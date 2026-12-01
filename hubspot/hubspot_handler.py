@@ -349,7 +349,7 @@ class HubSpotHandler(BaseETLHandler):
             # which otherwise injects an extra path segment and makes HubSpot
             # return a non-JSON body -> "Expecting value: line 1 column 1 (char 0)".
             encoded_email = quote(str(email), safe="")
-            stream_name = f"communication-preferences/v4/statuses/{encoded_email}/unsubscribe-all?channel=EMAIL"
+            stream_name = f"communication-preferences/2026-09/statuses/{encoded_email}/unsubscribe-all?channel=EMAIL"
             
             # Create a DataFrame with a single row but no columns (as per documentation)
             # The email is embedded in the URL path, so no data payload is needed
