@@ -914,6 +914,7 @@ def append_singer_records(
                 _json.dumps(
                     {"type": "RECORD", "stream": stream_name, "record": clean},
                     default=str,
+                    separators=(",", ":"),
                 )
                 + "\n"
             )
