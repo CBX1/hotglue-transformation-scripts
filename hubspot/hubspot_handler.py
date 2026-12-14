@@ -1047,8 +1047,12 @@ class HubSpotHandler(BaseETLHandler):
         if stream == "contacts":
             fields = self.build_connector_mapping().get(stream)
             if isinstance(fields, dict) and fields and all(isinstance(v, str) and v for v in fields.values()):
-                # The backend also derives bounce status from inputs outside the snapshot mapping.
-                keep_nulls = set(fields.values()) | {col for col in df.columns if "bounce" in col}
+                # The snapshot omits inputs and outputs of enrichment and bounce mappings.
+                keep_nulls = set(fields.values()) | {
+                    "associatedcompanyid", "accountId", "hubspot_owner_id", "crmOwnerName",
+                    "crmOwnerEmail", "_hg_list_memberships", "crmListMembershipDetails",
+                }
+                keep_nulls.update(col for col in df.columns if "bounce" in str(col).lower())
 
         wrapped_records = []
         for record in records:
