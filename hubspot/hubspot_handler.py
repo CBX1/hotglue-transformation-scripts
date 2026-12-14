@@ -1043,11 +1043,23 @@ class HubSpotHandler(BaseETLHandler):
         # Convert DataFrame to list of dictionaries
         records = df.to_dict(orient='records')
 
-        # Wrap each record
+        keep_nulls = None
+        if stream == "contacts":
+            fields = self.build_connector_mapping().get(stream)
+            if isinstance(fields, dict) and fields and all(isinstance(v, str) and v for v in fields.values()):
+                # The snapshot omits inputs and outputs of enrichment and bounce mappings.
+                keep_nulls = set(fields.values()) | {
+                    "associatedcompanyid", "accountId", "hubspot_owner_id", "crmOwnerName",
+                    "crmOwnerEmail", "_hg_list_memberships", "crmListMembershipDetails",
+                }
+                keep_nulls.update(col for col in df.columns if "bounce" in str(col).lower())
+
         wrapped_records = []
         for record in records:
             # Clean the record data recursively
             cleaned_record = self._clean_record_for_serialization(record)
+            if keep_nulls is not None:
+                cleaned_record = {k: v for k, v in cleaned_record.items() if v is not None or k in keep_nulls}
             cleaned_record["source"] = "HUBSPOT"
 
             if lookup_field is None:
