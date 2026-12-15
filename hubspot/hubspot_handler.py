@@ -21,7 +21,6 @@ import gluestick as gs
 
 from base_handler import BaseETLHandler
 from utils import (
-    map_stream_data,
     drop_sent_records,
     get_contact_data,
     transform_dot_notation_to_nested,
@@ -146,41 +145,6 @@ class HubSpotHandler(BaseETLHandler):
                 self._handle_accounts_write()
             else:
                 logger.info(f"HubSpot write: skipping stream '{stream}' by policy")
-    
-    def _handle_passthrough_stream(self, stream: str) -> None:
-        """
-        Handle streams that don't have mapping (pass through as-is).
-        
-        Args:
-            stream: Name of the stream to pass through
-        """
-        logger.info(f"Passing through unmapped stream: {stream}")
-        df = self.get_stream_data(stream)
-        output_stream = self.stream_name_mapping.get(stream, stream)
-        self.write_to_singer(df, output_stream)
-    
-    def _handle_standard_stream_write(self, stream: str, mapping: Dict) -> None:
-        """
-        Handle standard stream write with mapping transformations.
-        
-        Args:
-            stream: Name of the stream to process
-            mapping: Field mapping configuration for transformation
-        """
-        logger.info(f"Processing standard stream: {stream}")
-        
-        # Read any previously sent data for deduplication
-        sent_data = self.read_snapshot(self.stream_name_mapping[stream])
-        
-        # Get and transform the data
-        stream_data = self.get_stream_data(stream)
-        stream_columns, stream_data = map_stream_data(stream_data, stream, mapping)
-        
-        # Filter out already sent records
-        stream_data = drop_sent_records(stream, stream_data, sent_data)
-        
-        # Write to output
-        self.write_to_singer(stream_data, self.stream_name_mapping[stream])
     
     def _handle_contacts_write(self) -> None:
         """
