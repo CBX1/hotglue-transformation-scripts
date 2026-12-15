@@ -54,7 +54,7 @@ All ETL output passes through `prepare_for_singer()` (datetimes → ISO strings;
 
 | Config | Location | Owner |
 |---|---|---|
-| Tenant field mappings | `snapshots/tenant-config.json` → `hotglue_mapping.mapping.{FLOW_ID}.{target_stream}/{connector_stream}` | Synced into the job's snapshot dir by HotGlue; per tenant |
+| Tenant field mappings | `snapshots/tenant-config.json` → `hotglue_mapping.mapping.{FLOW_ID}.{target_stream}/{connector_stream}` | Synced into the job's snapshot dir by HotGlue; per tenant. HubSpot uses it only to drop unmapped null contact properties; streams and field mappings come from code and the backend |
 | Flow id | `FLOW` env var (HotGlue sets it per job) | HotGlue job env |
 | Connector | `CONNECTOR_ID` env var (`salesforce` \| `hubspot` \| `marketo`) | HotGlue job env |
 | Tap/target credentials (`Code`, `OrgId`) | each connector's `config.json` (HotGlue-managed; Descope access key per tenant) | HotGlue connector settings |
