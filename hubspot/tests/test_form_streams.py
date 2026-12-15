@@ -339,9 +339,9 @@ def test_realistic_forms_batch():
     assert wrapped.iloc[0]["sourceRecordId"] == FORM_ID
 
 
-def test_handle_read_without_mapping_processes_form_streams_only():
-    """A flow with no tenant mapping (the forms flow) must still emit the
-    pass-through form streams, while mapped CRM streams are skipped."""
+def test_handle_read_without_mapping_processes_crm_and_form_streams():
+    """A flow with no tenant mapping block still emits its CRM streams next to the
+    pass-through form streams: the backend mapping is the only field mapping."""
     import hubspot_handler as hh
 
     handler = _handler()
@@ -371,7 +371,7 @@ def test_handle_read_without_mapping_processes_form_streams_only():
         hh.iter_stream_chunks, hh.append_singer_records = orig_iter, orig_append
 
     written_streams = [s for s, _ in written]
-    assert written_streams == ["forms", "form_submissions"]
+    assert written_streams == ["contacts", "forms", "form_submissions"]
     assert all(count == 1 for _, count in written)
 
 
