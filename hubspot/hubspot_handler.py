@@ -21,7 +21,6 @@ import gluestick as gs
 
 from base_handler import BaseETLHandler
 from utils import (
-    map_stream_data,
     drop_sent_records,
     get_contact_data,
     transform_dot_notation_to_nested,
@@ -93,6 +92,12 @@ class HubSpotHandler(BaseETLHandler):
 
     FORM_STREAMS: Set[str] = {"forms", "form_submissions"}
 
+    # Our stream name -> HubSpot stream name, for every tenant. The backend's
+    # TenantEnrichmentMapping is the only field mapping, so the tenant-config block no
+    # longer gates or renames streams: a tenant without one used to get green jobs that
+    # sent nothing. Streams not listed keep their name.
+    STREAM_NAMES: Dict[str, str] = {"accounts": "companies", "contacts": "contacts"}
+
     # Streams whose _hg_list_memberships column is resolved into crmListMembershipDetails.
     # Deals get the same treatment as contacts/companies: Deal extends BaseTargetEntity,
     # which already carries crmListMembershipDetails, so leaving it out here would mean the
@@ -126,62 +131,22 @@ class HubSpotHandler(BaseETLHandler):
         Handle the write operation for HubSpot.
 
         Writes contacts unconditionally. Writes accounts (HubSpot companies) only when
-        a tenant mapping for accounts is present in stream_name_mapping — enabling
-        per-tenant opt-in without a feature flag. Association handling is delegated to
-        HubSpot's internal systems.
+        the tap sends account records, which it does only for tenants with an ACCOUNT
+        egestion mapping. Association handling is delegated to HubSpot's internal systems.
         """
-        if not self.mapping_for_flow:
-            raise ValueError("No write mapping found for HubSpot flow")
-
-        mapping = self.build_write_mapping()
         streams = self.list_available_streams()
 
         logger.info(f"HubSpot write: evaluating {len(streams)} streams")
 
         for stream in streams:
             if stream == "contacts":
-                self._handle_contacts_write(mapping)
+                self._handle_contacts_write()
             elif stream == "accounts":
-                self._handle_accounts_write(mapping)
+                self._handle_accounts_write()
             else:
                 logger.info(f"HubSpot write: skipping stream '{stream}' by policy")
     
-    def _handle_passthrough_stream(self, stream: str) -> None:
-        """
-        Handle streams that don't have mapping (pass through as-is).
-        
-        Args:
-            stream: Name of the stream to pass through
-        """
-        logger.info(f"Passing through unmapped stream: {stream}")
-        df = self.get_stream_data(stream)
-        output_stream = self.stream_name_mapping.get(stream, stream)
-        self.write_to_singer(df, output_stream)
-    
-    def _handle_standard_stream_write(self, stream: str, mapping: Dict) -> None:
-        """
-        Handle standard stream write with mapping transformations.
-        
-        Args:
-            stream: Name of the stream to process
-            mapping: Field mapping configuration for transformation
-        """
-        logger.info(f"Processing standard stream: {stream}")
-        
-        # Read any previously sent data for deduplication
-        sent_data = self.read_snapshot(self.stream_name_mapping[stream])
-        
-        # Get and transform the data
-        stream_data = self.get_stream_data(stream)
-        stream_columns, stream_data = map_stream_data(stream_data, stream, mapping)
-        
-        # Filter out already sent records
-        stream_data = drop_sent_records(stream, stream_data, sent_data)
-        
-        # Write to output
-        self.write_to_singer(stream_data, self.stream_name_mapping[stream])
-    
-    def _handle_contacts_write(self, mapping: Dict) -> None:
+    def _handle_contacts_write(self) -> None:
         """
         Handle contacts write for HubSpot.
         
@@ -191,9 +156,6 @@ class HubSpotHandler(BaseETLHandler):
         Additionally, for contacts with globalUnsubscribe=true, this method
         calls the HubSpot communication preferences API to unsubscribe them
         from all email communications.
-        
-        Args:
-            mapping: Field mapping configuration
         """
         logger.info("Processing contacts for HubSpot")
 
@@ -213,12 +175,11 @@ class HubSpotHandler(BaseETLHandler):
         del contacts_df_raw
 
         # Filter out already sent records
-        snapshot_name = f"{self.stream_name_mapping[mapping_name]}_{self.flow_id}"
-        sent_contacts = gs.read_snapshots(snapshot_name, self.snapshot_dir)
+        sent_contacts = self.read_snapshot(self.STREAM_NAMES[mapping_name])
         df_out = drop_sent_records("contacts", df_out, sent_contacts, None)
 
         # Write to output
-        self.write_to_singer(df_out, self.stream_name_mapping[mapping_name])
+        self.write_to_singer(df_out, self.STREAM_NAMES[mapping_name])
         logger.info(f"Processed {len(df_out)} contact records for HubSpot")
 
         # Call unsubscribe API for contacts with globalUnsubscribe=true
@@ -226,18 +187,13 @@ class HubSpotHandler(BaseETLHandler):
         # (CB-7840: CRM Sync Approval System gates critical field changes)
         self._handle_global_unsubscribe(contacts_for_unsub)
     
-    def _handle_accounts_write(self, mapping: Dict) -> None:
+    def _handle_accounts_write(self) -> None:
         """
         Handle accounts write for HubSpot (maps to HubSpot companies object).
 
-        Opt-in per tenant: if no accounts mapping exists in stream_name_mapping
-        (i.e., the backend has not configured TenantEgestionMapping for ACCOUNT→HUBSPOT
-        for this tenant), the stream is skipped gracefully.
+        Opt-in per tenant: the tap yields no account records unless the backend has a
+        TenantEgestionMapping for ACCOUNT→HUBSPOT, so the empty stream is skipped.
         """
-        if "accounts" not in self.stream_name_mapping:
-            logger.info("No accounts mapping configured for this tenant, skipping accounts write")
-            return
-
         logger.info("Processing accounts (companies) for HubSpot")
 
         accounts_df = self.get_stream_data("accounts")
@@ -255,8 +211,8 @@ class HubSpotHandler(BaseETLHandler):
             df_out["externalId"] = df_out["id"] if "id" in df_out.columns else None
 
         # Snapshot is written back by HotGlue's target connector after upsert (same as contacts)
-        snapshot_name = f"{self.stream_name_mapping['accounts']}_{self.flow_id}"
-        sent_accounts = gs.read_snapshots(snapshot_name, self.snapshot_dir)
+        snapshot_name = f"{self.STREAM_NAMES['accounts']}_{self.flow_id}"
+        sent_accounts = self.read_snapshot(self.STREAM_NAMES["accounts"])
 
         # Identify records whose hashed payload changed since the last sync. Passing the
         # changed frame as new_data re-includes updated accounts that drop_sent_records
@@ -271,7 +227,7 @@ class HubSpotHandler(BaseETLHandler):
         )
         df_out = drop_sent_records("accounts", df_out, sent_accounts, changed_accounts)
 
-        self.write_to_singer(df_out, self.stream_name_mapping["accounts"])
+        self.write_to_singer(df_out, self.STREAM_NAMES["accounts"])
         logger.info(f"Processed {len(df_out)} account records for HubSpot")
 
     def _handle_global_unsubscribe(self, contacts_df: pd.DataFrame) -> None:
@@ -504,32 +460,16 @@ class HubSpotHandler(BaseETLHandler):
         if not data_streams:
             logger.warning("No streams available for read operation")
             return
-        # Form and association streams pass through without field mapping; only CRM
-        # streams need a tenant mapping entry for this flow. Flows that carry solely
-        # pass-through streams (e.g. the forms flow) have no mapping at all.
-        if not self.mapping_for_flow:
-            logger.warning(
-                "No mapping for flow %s — only pass-through streams will be processed",
-                self.flow_id,
-            )
-
         # Build small lookup tables once — these stay in memory throughout (< 1 MB each)
         owner_lookup = self._prepare_owner_lookup(data_streams)
         list_lookup = self._prepare_list_lookup(data_streams)
         account_lookup = self._prepare_account_lookup()
 
-        inverse_mapping = {v: k for k, v in self.stream_name_mapping.items()}
+        inverse_mapping = {v: k for k, v in self.STREAM_NAMES.items()}
         target_streams = [s for s in self.READ_STREAM_ORDER if s in data_streams]
         logger.info("HubSpot read order: %s", target_streams)
 
         for stream in target_streams:
-            if (
-                not self.mapping_for_flow
-                and stream not in self.FORM_STREAMS
-                and stream not in self.ASSOCIATION_STREAMS
-            ):
-                logger.warning("Skipping mapped stream %s: no mapping for flow", stream)
-                continue
             logger.info("Processing read stream (chunked): %s", stream)
             output_stream = inverse_mapping.get(stream, stream)
             first_chunk = True
@@ -1048,6 +988,8 @@ class HubSpotHandler(BaseETLHandler):
             fields = self.build_connector_mapping().get(stream)
             if isinstance(fields, dict) and fields and all(isinstance(v, str) and v for v in fields.values()):
                 # The snapshot omits inputs and outputs of enrichment and bounce mappings.
+                # The last read of the tenant-config block: it keeps wide contact reads
+                # from filling the job's disk until the backend can supply this list.
                 keep_nulls = set(fields.values()) | {
                     "associatedcompanyid", "accountId", "hubspot_owner_id", "crmOwnerName",
                     "crmOwnerEmail", "_hg_list_memberships", "crmListMembershipDetails",
