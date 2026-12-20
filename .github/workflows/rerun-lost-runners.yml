@@ -26,13 +26,21 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          PR: ${{ github.event.workflow_run.pull_requests[0].number }}
         run: |
           set -euo pipefail
+          # Rerunning an older commit's run would re-enter its concurrency
+          # group and cancel the run on the PR's newer head.
+          if [ -n "$PR" ] && [ "$(gh api "repos/$REPO/pulls/$PR" -q .head.sha)" != "$RUN_SHA" ]; then
+            echo "PR #$PR has moved past $RUN_SHA; not rerunning."
+            exit 0
+          fi
           failed=$(gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" \
             -q '.jobs[] | select(.conclusion == "failure") | .id')
           lost=""
           for id in $failed; do
-            messages=$(gh api "repos/$REPO/check-runs/$id/annotations" -q '.[].message')
+            messages=$(gh api --paginate "repos/$REPO/check-runs/$id/annotations?per_page=50" -q '.[].message')
             if grep -qE 'lost communication with the server|runner has received a shutdown signal' <<<"$messages"; then
               lost="$lost $id"
             fi
