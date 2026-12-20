@@ -12,6 +12,7 @@ on:
 permissions:
   actions: write
   checks: read
+  pull-requests: read
 
 jobs:
   rerun:
@@ -32,7 +33,10 @@ jobs:
           set -euo pipefail
           # Rerunning an older commit's run would re-enter its concurrency
           # group and cancel the run on the PR's newer head.
-          if [ -n "$PR" ] && [ "$(gh api "repos/$REPO/pulls/$PR" -q .head.sha)" != "$RUN_SHA" ]; then
+          if [ -n "$PR" ]; then
+            head_sha=$(gh api "repos/$REPO/pulls/$PR" -q .head.sha)
+          fi
+          if [ -n "$PR" ] && [ "$head_sha" != "$RUN_SHA" ]; then
             echo "PR #$PR has moved past $RUN_SHA; not rerunning."
             exit 0
           fi
