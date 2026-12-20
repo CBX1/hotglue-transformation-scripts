@@ -1,0 +1,45 @@
+name: Rerun jobs that lost their runner
+
+# The cbx1-gke-runner-<size> runners sit on Spot nodes, which GCP can reclaim
+# mid-job with 30 seconds' notice. Such a job fails with a lost-runner message,
+# not a test failure, so rerun the run's failed jobs once.
+on:
+  workflow_run:
+    workflows:
+      - Deploy ETL to HotGlue
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+
+jobs:
+  rerun:
+    # The first attempt only, so a job that keeps losing its runner (for
+    # example one killed for running out of memory) fails rather than loops.
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt == 1
+    runs-on: cbx1-gke-runner-tiny
+    timeout-minutes: 5
+    steps:
+      - name: Rerun failed jobs if a runner was lost
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          failed=$(gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" \
+            -q '.jobs[] | select(.conclusion == "failure") | .id')
+          lost=""
+          for id in $failed; do
+            messages=$(gh api "repos/$REPO/check-runs/$id/annotations" -q '.[].message')
+            if grep -qE 'lost communication with the server|runner has received a shutdown signal' <<<"$messages"; then
+              lost="$lost $id"
+            fi
+          done
+          if [ -z "$lost" ]; then
+            echo "No failed job lost its runner; nothing to rerun."
+            exit 0
+          fi
+          echo "Jobs that lost their runner:$lost"
+          gh run rerun "$RUN_ID" --failed --repo "$REPO"
