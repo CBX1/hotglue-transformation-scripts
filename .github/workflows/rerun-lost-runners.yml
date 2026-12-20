@@ -1,8 +1,8 @@
 name: Rerun jobs that lost their runner
 
 # The cbx1-gke-runner-<size> runners sit on Spot nodes, which GCP can reclaim
-# mid-job with 30 seconds' notice. Such a job fails with a lost-runner message,
-# not a test failure, so rerun the run's failed jobs once.
+# mid-job with 30 seconds' notice. Such a job ends failed or cancelled with a
+# lost-runner annotation rather than a test failure, so rerun it once.
 on:
   workflow_run:
     workflows:
@@ -12,46 +12,56 @@ on:
 permissions:
   actions: write
   checks: read
+  contents: read
   pull-requests: read
 
 jobs:
   rerun:
     # The first attempt only, so a job that keeps losing its runner (for
     # example one killed for running out of memory) fails rather than loops.
-    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt == 1
+    if: >-
+      github.event.workflow_run.run_attempt == 1 &&
+      contains(fromJSON('["failure", "cancelled"]'), github.event.workflow_run.conclusion)
     runs-on: cbx1-gke-runner-tiny
     timeout-minutes: 5
     steps:
       - name: Rerun failed jobs if a runner was lost
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          RUN_ID: ${{ github.event.workflow_run.id }}
-          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
-          PR: ${{ github.event.workflow_run.pull_requests[0].number }}
-        run: |
-          set -euo pipefail
-          # Rerunning an older commit's run would re-enter its concurrency
-          # group and cancel the run on the PR's newer head.
-          if [ -n "$PR" ]; then
-            head_sha=$(gh api "repos/$REPO/pulls/$PR" -q .head.sha)
-          fi
-          if [ -n "$PR" ] && [ "$head_sha" != "$RUN_SHA" ]; then
-            echo "PR #$PR has moved past $RUN_SHA; not rerunning."
-            exit 0
-          fi
-          failed=$(gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" \
-            -q '.jobs[] | select(.conclusion == "failure") | .id')
-          lost=""
-          for id in $failed; do
-            messages=$(gh api --paginate "repos/$REPO/check-runs/$id/annotations?per_page=50" -q '.[].message')
-            if grep -qE 'lost communication with the server|runner has received a shutdown signal' <<<"$messages"; then
-              lost="$lost $id"
-            fi
-          done
-          if [ -z "$lost" ]; then
-            echo "No failed job lost its runner; nothing to rerun."
-            exit 0
-          fi
-          echo "Jobs that lost their runner:$lost"
-          gh run rerun "$RUN_ID" --failed --repo "$REPO"
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const run = context.payload.workflow_run;
+            const { owner, repo } = context.repo;
+            // An older commit's rerun would cancel the newer commit's run through
+            // a shared concurrency group, or deploy over it.
+            const pr = run.pull_requests[0];
+            if (pr) {
+              const { data } = await github.rest.pulls.get({ owner, repo, pull_number: pr.number });
+              if (data.state !== 'open' || data.head.sha !== run.head_sha) {
+                core.info(`PR #${pr.number} is closed or has moved past ${run.head_sha}; not rerunning.`);
+                return;
+              }
+            } else {
+              const { data } = await github.rest.repos.getBranch({ owner, repo, branch: run.head_branch });
+              if (data.commit.sha !== run.head_sha) {
+                core.info(`${run.head_branch} has moved past ${run.head_sha}; not rerunning.`);
+                return;
+              }
+            }
+            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, {
+              owner, repo, run_id: run.id, per_page: 100,
+            });
+            const lost = [];
+            for (const job of jobs.filter((j) => ['failure', 'cancelled'].includes(j.conclusion))) {
+              const notes = await github.paginate(github.rest.checks.listAnnotations, {
+                owner, repo, check_run_id: job.id, per_page: 50,
+              });
+              if (notes.some((n) => /lost communication with the server|runner has received a shutdown signal/.test(n.message))) {
+                lost.push(job.name);
+              }
+            }
+            if (lost.length === 0) {
+              core.info('No job lost its runner; nothing to rerun.');
+              return;
+            }
+            core.info(`Lost their runner: ${lost.join(', ')}`);
+            await github.rest.actions.reRunWorkflowFailedJobs({ owner, repo, run_id: run.id });
