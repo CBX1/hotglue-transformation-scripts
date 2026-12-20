@@ -41,9 +41,14 @@ jobs:
                 return;
               }
             } else {
-              const { data } = await github.rest.repos.getBranch({ owner, repo, branch: run.head_branch });
-              if (data.commit.sha !== run.head_sha) {
-                core.info(`${run.head_branch} has moved past ${run.head_sha}; not rerunning.`);
+              let head;
+              try {
+                ({ data: { object: { sha: head } } } = await github.rest.git.getRef({ owner, repo, ref: `heads/${run.head_branch}` }));
+              } catch (error) {
+                if (error.status !== 404) throw error;
+              }
+              if (head !== run.head_sha) {
+                core.info(`${run.head_branch} is not a branch or has moved past ${run.head_sha}; not rerunning.`);
                 return;
               }
             }
@@ -56,12 +61,18 @@ jobs:
                 owner, repo, check_run_id: job.id, per_page: 50,
               });
               if (notes.some((n) => /lost communication with the server|runner has received a shutdown signal/.test(n.message))) {
-                lost.push(job.name);
+                lost.push(job);
               }
             }
             if (lost.length === 0) {
               core.info('No job lost its runner; nothing to rerun.');
               return;
             }
-            core.info(`Lost their runner: ${lost.join(', ')}`);
-            await github.rest.actions.reRunWorkflowFailedJobs({ owner, repo, run_id: run.id });
+            core.info(`Lost their runner: ${lost.map((j) => j.name).join(', ')}`);
+            // rerun-failed-jobs refuses a run with no failed job, and a reclaimed
+            // job can end cancelled, so rerun the whole run in that case.
+            if (lost.every((j) => j.conclusion === 'failure')) {
+              await github.rest.actions.reRunWorkflowFailedJobs({ owner, repo, run_id: run.id });
+            } else {
+              await github.rest.actions.reRunWorkflow({ owner, repo, run_id: run.id });
+            }
