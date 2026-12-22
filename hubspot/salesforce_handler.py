@@ -280,41 +280,53 @@ class SalesforceHandler(BaseETLHandler):
         return domain or None
 
     def handle_read(self) -> None:
-        """
-        Handle the read operation for Salesforce data.
-        
-        This method:
-        1. Reads data from Salesforce format
-        2. Transforms it to a standardized data warehouse format
-        3. Enriches with CBX1 IDs where available
-        4. Applies field transformations and nested structure handling
-        """
-        logger.info("Starting Salesforce read operation")
-        
-        data_streams = self.list_available_streams()
-        if not data_streams or not self.mapping_for_flow:
-            logger.warning("No streams or mapping available for read operation")
-            return
-        
-        # Route connector streams (Account/Contact/Lead) to their CBX1 target from the mapping
-        # keys. Contact and Lead both map to `contacts`; the backend owns field mapping.
-        connector_to_target = {}
-        for key in self.mapping_for_flow:
-            parts = key.split("/")
-            if len(parts) == 2:
-                target, connector = parts
-                connector_to_target[connector] = target
+        # Read mappings live in Different. The tenant block still controls outbound writes.
+        streams = set(self.list_available_streams())
+        if self.mapping_for_flow:
+            streams.intersection_update(key.split("/")[-1] for key in self.mapping_for_flow)
+        if "Account" in streams:
+            self._write_read_output(self._process_read_stream("Account", "accounts"), "accounts")
 
-        target_streams = [s for s in data_streams if s in connector_to_target]
-        if not target_streams:
-            logger.warning(
-                "No Salesforce streams matched the mapping (received=%s, mapped=%s)",
-                data_streams, list(connector_to_target.keys()),
-            )
-        for stream in target_streams:
-            self._process_read_stream(stream, connector_to_target[stream])
-    
-    def _process_read_stream(self, stream: str, output_stream: str) -> None:
+        people = [
+            self._process_read_stream(stream, "contacts")
+            for stream in ("Contact", "Lead") if stream in streams
+        ]
+        if people:
+            self._write_read_output(self._resolve_people(pd.concat(people, ignore_index=True)), "contacts")
+
+    @staticmethod
+    def _resolve_people(people: pd.DataFrame) -> pd.DataFrame:
+        if people.empty:
+            return people
+
+        contacts = {row["Id"]: row for row in people["data"] if row["salesforceObject"] == "Contact"}
+        converted = []
+        for index, row in people["data"].items():
+            if row["salesforceObject"] != "Lead":
+                continue
+            contact_id = row.get("ConvertedContactId")
+            if row.get("IsConverted") and not contact_id:
+                raise ValueError("Converted Salesforce Lead is missing ConvertedContactId")
+            # A conversion can span incremental runs. Forward a standalone conversion
+            # to the backend, which can resolve it against the previous Lead ID.
+            if contact_id not in contacts:
+                continue
+            contact = contacts[contact_id]
+            if "salesforceLeadId" in contact:
+                raise ValueError("Multiple converted Leads for a Contact are ambiguous")
+            contact["salesforceLeadId"] = row["Id"]
+            if row.get("HasOptedOutOfEmail"):
+                contact["HasOptedOutOfEmail"] = True
+            converted.append(index)
+
+        people = people.drop(index=converted)
+        # The target correlates batch results by lookupKey, so two unlinked
+        # records with the same email would silently share a success result.
+        if people["lookupKey"].duplicated().any():
+            raise ValueError("Salesforce person lookup is ambiguous: duplicate email without a conversion link")
+        return people
+
+    def _process_read_stream(self, stream: str, output_stream: str) -> pd.DataFrame:
         """
         Process a single Salesforce connector stream for the read (CRM -> CBX1) path.
 
@@ -331,6 +343,10 @@ class SalesforceHandler(BaseETLHandler):
 
         stream_data = self.get_stream_data(stream)
 
+        for field in ("IsDeleted", "IsConverted", "HasOptedOutOfEmail"):
+            if field in stream_data:
+                stream_data[field] = stream_data[field].map(lambda value: value.lower() == "true" if isinstance(value, str) else value)
+
         # Drop Salesforce soft-deleted records (parallels HubSpot's archived filter)
         stream_data = self._filter_deleted_records(stream_data)
 
@@ -340,16 +356,19 @@ class SalesforceHandler(BaseETLHandler):
             lookup_field = "domain"
         else:
             stream_data = self._update_contact_account_ids(stream_data)
-            lookup_field = "Email"  # contacts/leads match by email
+            stream_data = stream_data.copy()
+            stream_data["salesforceObject"] = stream
+            if "Email" in stream_data:
+                stream_data["Email"] = stream_data["Email"].astype("string").str.strip().str.lower()
+            lookup_field = "Email"
 
         # Normalise any dot-notation fields into nested objects
         stream_data = transform_dot_notation_to_nested(stream_data)
 
         # Wrap for cbx1-target; raw Salesforce field names stay inside `data` for the backend to map.
-        wrapped = self._wrap_records_with_metadata(
+        return self._wrap_records_with_metadata(
             stream_data, output_stream, source="SALESFORCE", id_field="Id", lookup_field=lookup_field
         )
-        self._write_read_output(wrapped, output_stream)
 
     def _filter_deleted_records(self, df: pd.DataFrame) -> pd.DataFrame:
         """Remove Salesforce soft-deleted records (IsDeleted == true)."""
