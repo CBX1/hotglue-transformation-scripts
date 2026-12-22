@@ -1,0 +1,61 @@
+import json
+import sys
+from pathlib import Path
+
+import gluestick as gs
+import pandas as pd
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from salesforce_handler import SalesforceHandler  # noqa: E402
+
+
+def write(tmp_path, **streams):
+    for name in ("sync-output", "snapshots", "etl-output"):
+        (tmp_path / name).mkdir()
+    for name, rows in streams.items():
+        pd.DataFrame(rows).to_parquet(tmp_path / "sync-output" / f"{name}-20260101T000000.parquet")
+    handler = SalesforceHandler(
+        connector_id="salesforce", flow_id="crm", reader=gs.Reader(str(tmp_path / "sync-output")),
+        mapping_for_flow=None, stream_name_mapping=None, input_dir=str(tmp_path / "sync-output"),
+        snapshot_dir=str(tmp_path / "snapshots"), output_dir=str(tmp_path / "etl-output"),
+    )
+    handler.handle_write()
+    output = tmp_path / "etl-output" / "data.singer"
+    if not output.exists():
+        return {}
+    messages = map(json.loads, output.read_text().splitlines())
+    return {m["stream"]: m["record"] for m in messages if m["type"] == "RECORD"}
+
+
+def test_write_preserves_remote_kind_and_only_sends_mapped_values(tmp_path):
+    contact = dict(id="c", crmSystem="SALESFORCE", crmAssociationId="003000000000001",
+                   FirstName="Avery", City="Oslo", Department="Sales", updatedBy="private")
+    lead = dict(contact, id="l", crmAssociationId="00Q000000000002", accountId="a", Company="Different")
+    account = dict(id="a", crmSystem="SALESFORCE", crmAssociationId="001000000000003", Name="Different")
+    result = write(tmp_path, contacts=[contact, lead], accounts=[account])
+    assert result == {
+        "Account": {"Id": account["crmAssociationId"], "externalId": "a", "Name": "Different"},
+        "Contact": {"Id": contact["crmAssociationId"], "externalId": "c", "FirstName": "Avery",
+                    "MailingCity": "Oslo", "Department": "Sales"},
+        "Lead": {"Id": lead["crmAssociationId"], "externalId": "l", "FirstName": "Avery",
+                 "City": "Oslo", "Company": "Different"},
+    }
+
+
+def test_unlinked_or_foreign_records_never_turn_into_creates(tmp_path):
+    contact = dict(id="c", crmAssociationId="003000000000001", crmSystem="HUBSPOT", FirstName="Skip")
+    assert write(tmp_path, contacts=[contact, dict(contact, crmSystem="SALESFORCE", crmAssociationId=None),
+                                    dict(contact, crmSystem="SALESFORCE", crmAssociationId="001000000000003")]) == {}
+
+
+def test_linked_updates_respect_successful_snapshots(tmp_path, monkeypatch):
+    row = dict(id="c", crmSystem="SALESFORCE", crmAssociationId="003000000000001", Title="Director")
+    monkeypatch.setattr(gs, "read_snapshots", lambda *_: pd.DataFrame([{"InputId": "c"}]))
+    monkeypatch.setattr(gs, "drop_redundant", lambda frame, *a, **kw: frame.iloc[:0])
+    assert write(tmp_path, contacts=[row]) == {}
+
+
+def test_linked_updates_resend_changed_content(tmp_path, monkeypatch):
+    row = dict(id="c", crmSystem="SALESFORCE", crmAssociationId="003000000000001", Title="Director")
+    monkeypatch.setattr(gs, "read_snapshots", lambda *_: pd.DataFrame([{"InputId": "c"}]))
+    assert write(tmp_path, contacts=[row])["Contact"]["Title"] == "Director"

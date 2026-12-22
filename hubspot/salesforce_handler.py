@@ -65,7 +65,8 @@ class SalesforceHandler(BaseETLHandler):
         attach Contacts to their Account (the snapshot is empty until accounts sync).
         """
         if not self.mapping_for_flow:
-            raise ValueError("No write mapping found for Salesforce flow")
+            self._write_linked_records()
+            return
 
         streams = self.list_available_streams()
         logger.info(f"Salesforce write: evaluating {len(streams)} streams")
@@ -78,6 +79,46 @@ class SalesforceHandler(BaseETLHandler):
                 self._handle_accounts_write()
             else:
                 logger.info(f"Salesforce write: skipping unsupported stream '{stream}' by policy")
+
+    def _write_linked_records(self) -> None:
+        # The backend defaults already use Salesforce field names. A Contact without
+        # an Account is still a Contact, and a linked Lead stays a Lead until conversion.
+        person = ["FirstName", "LastName", "Email", "Phone", "MobilePhone", "Title", "Salutation"]
+        address = ["Street", "City", "State", "PostalCode", "Country"]
+        streams = set(self.list_available_streams())
+        for stream, kinds in (
+            ("accounts", [("Account", "001", ["Name", "Website", "Description", "Industry", "NumberOfEmployees"])]),
+            ("contacts", [("Contact", "003", person + address + ["Department"]),
+                          ("Lead", "00Q", person + address + ["Company", "Website", "Status"])]),
+        ):
+            if stream not in streams:
+                continue
+            rows = self.get_stream_data(stream)
+            if rows.empty or not {"crmSystem", "crmAssociationId", "id"}.issubset(rows.columns):
+                continue
+            for kind, prefix, fields in kinds:
+                valid = rows["crmAssociationId"].astype("string").str.fullmatch(
+                    prefix + r"[a-zA-Z0-9]{12}(?:[a-zA-Z0-9]{3})?", na=False
+                )
+                linked = rows.loc[valid & (rows["crmSystem"] == "SALESFORCE") & rows["id"].notna()]
+                if linked.empty:
+                    continue
+                mapping = {key: key for key in fields if key in linked}
+                if kind == "Contact":
+                    mapping.update({key: "Mailing" + key for key in address if key in linked})
+                if not mapping:
+                    continue
+                out = linked[["id", "crmAssociationId", *mapping]].rename(
+                    columns={"id": "externalId", "crmAssociationId": "Id", **mapping}
+                )
+                out = out.dropna(subset=list(mapping.values()), how="all")
+                if out.empty:
+                    continue
+                changed = gs.drop_redundant(
+                    out.copy(), f"{kind}_{self.flow_id}.content", self.snapshot_dir,
+                    pk=["externalId"], use_csv=True,
+                )
+                self.write_to_singer(drop_sent_records(stream, out, self.read_snapshot(kind), changed), kind)
 
     def _handle_accounts_write(self) -> None:
         """
