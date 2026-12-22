@@ -94,13 +94,16 @@ class SalesforceHandler(BaseETLHandler):
             if stream not in streams:
                 continue
             rows = self.get_stream_data(stream)
-            if rows.empty or not {"crmSystem", "crmAssociationId", "id"}.issubset(rows.columns):
+            if rows is None or rows.empty or not {"crmSystem", "crmAssociationId", "id"}.issubset(rows.columns):
+                logger.info("Skipping %s: no rows with Salesforce identity columns", stream)
                 continue
+            has_id = rows["id"].astype("string").str.strip().ne("")
             for kind, prefix, fields in kinds:
                 valid = rows["crmAssociationId"].astype("string").str.fullmatch(
                     prefix + r"[a-zA-Z0-9]{12}(?:[a-zA-Z0-9]{3})?", na=False
                 )
-                linked = rows.loc[valid & (rows["crmSystem"] == "SALESFORCE") & rows["id"].notna()]
+                linked = rows.loc[valid & (rows["crmSystem"] == "SALESFORCE") & has_id]
+                logger.info("Linked %s records: %d of %d %s", kind, len(linked), len(rows), stream)
                 if linked.empty:
                     continue
                 mapping = {key: key for key in fields if key in linked}

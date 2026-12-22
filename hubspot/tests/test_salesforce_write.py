@@ -59,3 +59,8 @@ def test_linked_updates_resend_changed_content(tmp_path, monkeypatch):
     row = dict(id="c", crmSystem="SALESFORCE", crmAssociationId="003000000000001", Title="Director")
     monkeypatch.setattr(gs, "read_snapshots", lambda *_: pd.DataFrame([{"InputId": "c"}]))
     assert write(tmp_path, contacts=[row])["Contact"]["Title"] == "Director"
+
+
+def test_blank_snapshot_ids_are_skipped(tmp_path):
+    row = dict(id="  ", crmSystem="SALESFORCE", crmAssociationId="003000000000001", Title="Director")
+    assert write(tmp_path, contacts=[row]) == {}
