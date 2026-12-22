@@ -145,7 +145,7 @@ class BaseETLHandler(ABC):
         """
         return gs.snapshot_records(df, stream_name, self.snapshot_dir, pk=pk)
     
-    def write_to_singer(self, df: pd.DataFrame, stream_name: str) -> None:
+    def write_to_singer(self, df: pd.DataFrame, stream_name: str, schema: Optional[Dict] = None) -> None:
         """
         Write a DataFrame to Singer format.
         
@@ -167,6 +167,7 @@ class BaseETLHandler(ABC):
             stream_name,
             self.output_dir,
             allow_objects=True,
+            schema=schema,
         )
         logger.info(f"Wrote {len(output_df)} records to stream: {stream_name}")
     

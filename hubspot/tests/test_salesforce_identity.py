@@ -48,13 +48,18 @@ def test_conversion_keeps_the_contact_and_the_former_lead_id(tmp_path):
     person = rows[0][1]
     assert person["lookupKey"] == CONTACT["Email"]
     assert person["sourceRecordId"] == "003C"
-    assert person["data"]["salesforceLeadId"] == "00QL"
+    assert person["data"]["salesforceLeadIds"] == ["00QL"]
     assert person["data"]["HasOptedOutOfEmail"] is True
 
 
 def test_unrelated_same_email_never_picks_a_winner(tmp_path):
-    with pytest.raises(ValueError, match="ambiguous"):
-        read(tmp_path, {"Lead": [dict(LEAD, Email=" Avery@EXAMPLE.org ")], "Contact": [CONTACT]})
+    other = dict(CONTACT, Id="003D", Email="unrelated@example.org")
+    rows = read(tmp_path, {"Lead": [dict(LEAD, Email=" Avery@EXAMPLE.org ")], "Contact": [CONTACT, other]})
+    records = {row["lookupKey"]: row["data"] for _, row in rows}
+    assert set(records) == {"003C", "00QL", "unrelated@example.org"}
+    assert records["003C"]["salesforceIdentityConflict"]
+    assert records["00QL"]["salesforceIdentityConflict"]
+    assert "salesforceIdentityConflict" not in records["unrelated@example.org"]
 
 
 def test_conversion_delta_keeps_the_link_without_claiming_contact_fields(tmp_path):
@@ -90,8 +95,40 @@ def test_missing_conversion_link_is_rejected(tmp_path):
         read(tmp_path, {"Lead": [dict(LEAD, IsConverted=True)]})
 
 
-def test_ambiguous_conversion_never_discards_an_alias(tmp_path):
+@pytest.mark.parametrize("include_contact", [True, False])
+def test_converted_leads_share_aliases_and_opt_out(tmp_path, include_contact):
+    first = dict(LEAD, IsConverted=True, ConvertedContactId="003C", HasOptedOutOfEmail=False)
+    second = dict(first, Id="00QM", HasOptedOutOfEmail=True)
+    streams = {"Lead": [first, second, first]}
+    if include_contact:
+        streams["Contact"] = [CONTACT]
+    rows = read(tmp_path, streams)
+    assert len(rows) == 1
+    record = rows[0][1]
+    assert record["sourceRecordId"] == ("003C" if include_contact else "00QL")
+    assert record["data"]["salesforceLeadIds"] == ["00QL", "00QM"]
+    assert record["data"]["HasOptedOutOfEmail"] is True
+
+
+def test_lead_claimed_by_different_contacts_is_flagged_before_target_batching(tmp_path):
     first = dict(LEAD, IsConverted=True, ConvertedContactId="003C")
-    second = dict(first, Id="00QM", Email="second@example.org")
-    with pytest.raises(ValueError, match="Multiple converted Leads"):
-        read(tmp_path, {"Lead": [first, second], "Contact": [CONTACT]})
+    second = dict(first, ConvertedContactId="003D")
+    other = dict(CONTACT, Id="003D", Email="other@example.org")
+    rows = read(tmp_path, {"Lead": [first, second], "Contact": [CONTACT, other]})
+    assert len(rows) == 2
+    assert all(row["data"]["salesforceIdentityConflict"] for _, row in rows)
+
+
+@pytest.mark.parametrize("linked_first", [True, False])
+def test_singer_keeps_identity_fields_after_the_first_row(tmp_path, linked_first):
+    converted = dict(LEAD, IsConverted=True, ConvertedContactId="003C", HasOptedOutOfEmail=True)
+    unrelated = dict(CONTACT, Id="003D", Email="duplicate@example.org")
+    duplicate = dict(LEAD, Id="00QD", Email=unrelated["Email"])
+    contacts = [CONTACT, unrelated] if linked_first else [unrelated, CONTACT]
+    rows = read(tmp_path, {"Contact": contacts, "Lead": [converted, duplicate]})
+    people = {row["sourceRecordId"]: row["data"] for _, row in rows}
+    assert people["003C"]["salesforceLeadIds"] == ["00QL"]
+    assert people["003C"]["HasOptedOutOfEmail"] is True
+    assert people["003D"]["salesforceIdentityConflict"] is True
+    assert people["00QD"]["salesforceIdentityConflict"] is True
+    assert people["00QD"]["Company"] == "Example"
