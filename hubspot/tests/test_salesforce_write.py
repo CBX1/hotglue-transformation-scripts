@@ -31,7 +31,7 @@ def test_write_preserves_remote_kind_and_only_sends_mapped_values(tmp_path):
     contact = dict(id="c", crmSystem="SALESFORCE", crmAssociationId="003000000000001",
                    FirstName="Avery", City="Oslo", Department="Sales", updatedBy="private")
     lead = dict(contact, id="l", crmAssociationId="00Q000000000002", accountId="a", Company="Different")
-    account = dict(id="a", crmSystem="SALESFORCE", crmAssociationId="001000000000003", Name="Different")
+    account = dict(id="a", crmSystem="SALESFORCE", crmAssociationId="001000000000003", Name="Different", Website="example.org")
     result = write(tmp_path, contacts=[contact, lead], accounts=[account])
     assert result == {
         "Account": {"Id": account["crmAssociationId"], "externalId": "a", "Name": "Different"},

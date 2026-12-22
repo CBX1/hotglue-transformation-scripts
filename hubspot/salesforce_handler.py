@@ -87,7 +87,7 @@ class SalesforceHandler(BaseETLHandler):
         address = ["Street", "City", "State", "PostalCode", "Country"]
         streams = set(self.list_available_streams())
         for stream, kinds in (
-            ("accounts", [("Account", "001", ["Name", "Website", "Description", "Industry", "NumberOfEmployees"])]),
+            ("accounts", [("Account", "001", ["Name", "Description", "Industry", "NumberOfEmployees"])]),
             ("contacts", [("Contact", "003", person + address + ["Department"]),
                           ("Lead", "00Q", person + address + ["Company", "Website", "Status"])]),
         ):
