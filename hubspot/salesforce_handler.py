@@ -291,6 +291,7 @@ class SalesforceHandler(BaseETLHandler):
             self._process_read_stream(stream, "contacts")
             for stream in ("Contact", "Lead") if stream in streams
         ]
+        people = [frame for frame in people if not frame.empty]
         if people:
             self._write_read_output(self._resolve_people(pd.concat(people, ignore_index=True)), "contacts")
 
@@ -299,6 +300,8 @@ class SalesforceHandler(BaseETLHandler):
         if people.empty:
             return people
 
+        if people["sourceRecordId"].isna().any():
+            raise ValueError("Salesforce person is missing Id")
         contacts = {row["Id"]: row for row in people["data"] if row["salesforceObject"] == "Contact"}
         converted = []
         for index, row in people["data"].items():
