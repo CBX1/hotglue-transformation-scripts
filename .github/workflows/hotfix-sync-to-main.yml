@@ -1,0 +1,170 @@
+name: Sync production changes to main
+
+on:
+  push:
+    branches:
+      - production
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-production-to-main
+  cancel-in-progress: false
+
+jobs:
+  sync-to-main:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout production
+        uses: actions/checkout@v6
+        with:
+          ref: production
+          fetch-depth: 0
+
+      - name: Count production commits missing from main
+        id: unsynced
+        run: echo "count=$(git rev-list --count origin/main..HEAD)" >> "$GITHUB_OUTPUT"
+
+      # Before the push, so missing app secrets don't leave a stray branch.
+      - name: Generate GitHub App Token
+        id: generate-token
+        if: steps.unsynced.outputs.count != '0'
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.SYNC_APP_ID }}
+          private-key: ${{ secrets.SYNC_APP_PRIVATE_KEY }}
+
+      - name: Configure Git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      - name: Create sync branch
+        if: steps.unsynced.outputs.count != '0'
+        run: |
+          TIMESTAMP=$(date +"%Y%m%d-%H%M%S")
+          BRANCH_NAME="sync/production-to-main-${TIMESTAMP}"
+          echo "Creating branch: $BRANCH_NAME"
+          git checkout -b "$BRANCH_NAME"
+          git push origin "$BRANCH_NAME"
+          echo "SYNC_BRANCH=$BRANCH_NAME" >> $GITHUB_ENV
+
+      - name: Create PR to main
+        if: steps.unsynced.outputs.count != '0'
+        env:
+          GH_TOKEN: ${{ steps.generate-token.outputs.token }}
+        run: |
+          EXISTING_PR=$(gh pr list --base main --label "sync-production" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$EXISTING_PR" ]; then
+            echo "Existing sync PR #$EXISTING_PR found. Closing it first."
+            gh pr close "$EXISTING_PR" --comment "Superseded by newer sync from production"
+          fi
+
+          LATEST_COMMIT=$(git log -1 --pretty=format:"%h - %s")
+          LATEST_COMMIT_TITLE=$(git log -1 --pretty=format:"%s")
+
+          gh pr create \
+            --title "🔄 $LATEST_COMMIT_TITLE" \
+            --body "**Auto-generated sync PR**
+
+          This PR syncs the latest changes from production branch to main.
+
+          **Latest production commit:** $LATEST_COMMIT
+
+          ---
+          _Auto-created and auto-merged by GitHub Actions when conflict-free. Failures are reported in #sync-prs._" \
+            --base main \
+            --head "$SYNC_BRANCH" \
+            --label "sync-production"
+
+          PR_INFO=$(gh pr view "$SYNC_BRANCH" --json number,url)
+          {
+            echo "PR_NUMBER=$(echo "$PR_INFO" | jq -r '.number')"
+            echo "PR_URL=$(echo "$PR_INFO" | jq -r '.url')"
+            echo "PR_TITLE=🔄 $LATEST_COMMIT_TITLE"
+          } >> $GITHUB_ENV
+
+          echo "✅ Sync PR created: $(echo "$PR_INFO" | jq -r '.url')"
+
+      - name: Merge if no conflicts
+        id: merge
+        if: steps.unsynced.outputs.count != '0'
+        env:
+          GH_TOKEN: ${{ steps.generate-token.outputs.token }}
+        run: |
+          # GitHub computes mergeability lazily; poll up to 2 min until it is known.
+          RESULT="unknown"
+          for i in $(seq 1 12); do
+            MERGEABLE=$(gh pr view "$PR_NUMBER" --json mergeable --jq '.mergeable')
+            echo "Poll $i: mergeable=$MERGEABLE"
+            if [ "$MERGEABLE" = "CONFLICTING" ]; then
+              RESULT="conflict"
+              break
+            fi
+            if [ "$MERGEABLE" = "MERGEABLE" ]; then
+              if gh pr merge "$PR_NUMBER" --merge --delete-branch --admin; then
+                RESULT="merged"
+              else
+                RESULT="merge_failed"
+              fi
+              break
+            fi
+            sleep 10
+          done
+          echo "result=$RESULT" >> $GITHUB_OUTPUT
+          # Fail the job so a failed sync shows red; the notify step still runs (failure()).
+          [ "$RESULT" = "merged" ]
+
+      - name: Send Slack notification to #sync-prs (failures only)
+        if: failure()
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL_SYNC_PRS }}
+          MERGE_RESULT: ${{ steps.merge.outputs.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -z "$SLACK_WEBHOOK_URL" ]; then
+            echo "⚠️ SLACK_WEBHOOK_URL_SYNC_PRS not configured; skipping"
+            exit 0
+          fi
+
+          case "$MERGE_RESULT" in
+            conflict)
+              HEADER="🛑 Sync PR has conflicts — manual resolution required"
+              DETAIL="Auto-merge skipped. Resolve the conflicts on the PR."
+              ;;
+            merge_failed)
+              HEADER="❌ Sync PR merge failed"
+              DETAIL="Conflict-free, but the merge command failed. See the workflow run."
+              ;;
+            *)
+              HEADER="❔ Sync PR needs attention"
+              DETAIL="Outcome could not be determined automatically."
+              ;;
+          esac
+
+          if [ -n "$PR_NUMBER" ]; then
+            LINK="*PR:* <$PR_URL|#$PR_NUMBER — $PR_TITLE>"
+          else
+            HEADER="❌ Sync failed before a PR was opened"
+            DETAIL="Production is not synced to main."
+            LINK="*Run:* <$RUN_URL|View the workflow run>"
+          fi
+
+          SLACK_PAYLOAD=$(jq -n \
+            --arg header "$HEADER" \
+            --arg link "$LINK" \
+            --arg detail "$DETAIL" \
+            '{
+              blocks: [
+                { type: "section", text: { type: "mrkdwn", text: ("*" + $header + "*") } },
+                { type: "section", text: { type: "mrkdwn", text: ($link + "\n" + $detail) } },
+                { type: "context", elements: [ { type: "mrkdwn", text: "production → main sync (hotglue-transformation-scripts)" } ] }
+              ]
+            }')
+
+          curl -sS --fail -X POST -H 'Content-type: application/json' --data "$SLACK_PAYLOAD" "$SLACK_WEBHOOK_URL"
+          echo "Slack notification sent to #sync-prs"

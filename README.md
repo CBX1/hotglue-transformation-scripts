@@ -43,7 +43,7 @@ The system supports two job types:
 
 ### How a job executes (mental model)
 
-1. `etl.py` loads `snapshots/tenant-config.json` → `hotglue_mapping.mapping.{FLOW}` and derives `stream_name_mapping` from its `target/connector` keys (e.g. `"contacts/Contact"` for a Salesforce write, `"contacts/contacts"` for a HubSpot read). **A stream absent from the mapping is not written** — that's the write-policy opt-in signal.
+1. `etl.py` loads `snapshots/tenant-config.json` → `hotglue_mapping.mapping.{FLOW}` and derives `stream_name_mapping` from its `target/connector` keys (e.g. `"contacts/Contact"` for a Salesforce write, `"contacts/contacts"` for a HubSpot read). **A stream absent from the mapping is not written** — that's the write-policy opt-in signal for Salesforce and Marketo. HubSpot ignores the block for streams: it uses the fixed names in `HubSpotHandler.STREAM_NAMES` (`companies` ↔ `accounts`, every other stream keeps its name), and the backend's `TenantEnrichmentMapping` is its only field mapping. The block's contact field list is read only to drop unmapped null contact properties (keeps wide reads off the job's disk); without a block all nulls are kept.
 2. The connector handler (`{connector}_handler.py`, subclass of `base_handler.py`) implements `handle_write()` / `handle_read()`.
 3. Write path: `gs.Reader(sync-output)` → `map_stream_data()` (field mapping) → `drop_sent_records()` (dedupe vs `snapshots/{stream}_{FLOW}.snapshot.csv`) → connector-specific logic (e.g. `split_contacts_by_account()` for SF Contact/Lead) → `write_to_singer()` → `etl-output/data.singer`.
 4. Read path: CRM parquet → field normalization → inject `crmSystem`, rename `remote_id`→`crmAssociationId`, set `lookupKey` → Singer output for `cbx1-target-hotglue`.
@@ -230,7 +230,7 @@ Deals get the same `_hg_list_memberships` → `crmListMembershipDetails` resolut
 ## Write Policy
 
 - **Salesforce**: `contacts` are always written, split into `Contact` (account-linked) and `Lead` (accountless) by account linkage. `accounts` are written to the Salesforce `Account` object **when the flow has an `accounts/Account` mapping**. Contacts whose account has not yet synced to Salesforce are held back (not written as Leads) so they sync as `Contact`s once the account lands and the `Account` snapshot maps `CBX1-account-id → SF-Account-Id`. Other objects are not written.
-- **HubSpot**: `contacts` are always written. `accounts` (HubSpot companies object) are written **only when the tenant has a `TenantEgestionMapping` configured for `ACCOUNT → HUBSPOT`** — the presence of an `"accounts"` key in `stream_name_mapping` is the opt-in signal. Other objects are not written.
+- **HubSpot**: `contacts` are always written. `accounts` (HubSpot companies object) are written **only when the tenant has a `TenantEgestionMapping` configured for `ACCOUNT → HUBSPOT`** — without one the tap sends no account records, and an empty `accounts` stream writes nothing. The tenant-config block plays no part. Other objects are not written.
 
 ## Supported CRM Systems
 
@@ -371,7 +371,7 @@ The script provides detailed logging for:
 1. **Ran from repo root** → `sync-output` not found / empty output. `cd hubspot` first.
 2. **No accounts sent**: Contacts processing skipped if no accounts available
 3. **Contacts silently held back (Salesforce)**: their account hasn't synced yet — by design (see [Write Policy](#write-policy)), not a bug
-4. **Stream "ignored"**: no `{stream}/{Object}` key in the flow's mapping — the write-policy opt-in signal
+4. **Stream "ignored" (Salesforce, Marketo)**: no `{stream}/{Object}` key in the flow's mapping — the write-policy opt-in signal
 5. **Everything re-sent**: missing/blown-away snapshot file (dedupe state lives in `snapshots/`)
 6. **Missing mapping**: Streams processed without transformation if mapping unavailable
 7. **Configuration errors**: Check tenant-config.json format and field mappings
