@@ -82,7 +82,9 @@ class Salesforce:
             raise ValueError("List View query does not match the Salesforce object")
         filters = query[match.end():]
         if not selected:
-            filters = re.sub(r"\bORDER\s+BY\s+[\w.,\s]+$", "", filters, flags=re.IGNORECASE).rstrip()
+            before, order, sort = filters.rpartition(" ORDER BY ")
+            if order and "'" not in sort:
+                filters = before
             count = self.get("query", f"SELECT COUNT() FROM {obj}" + filters)
             return count["totalSize"], set()
         size, rows = self.query(f"SELECT Id FROM {obj}" + filters, limit)
@@ -213,7 +215,9 @@ class SalesforceSegmentSyncHandler(SegmentSyncHandler):
                 continue
             if segment_id not in scope:
                 continue
-            snapshot = read_list_snapshot(self.snapshot_dir, self.flow_id, segment_id)
+            # HubSpot already uses raw list IDs in this flow's shared snapshot directory.
+            snapshot_id = "salesforce_" + segment_id
+            snapshot = read_list_snapshot(self.snapshot_dir, self.flow_id, snapshot_id)
             if snapshot:
                 apply_confirmation(snapshot, confirmed.get(segment_id))
             records, stream, sent = build_membership_records(
@@ -223,7 +227,7 @@ class SalesforceSegmentSyncHandler(SegmentSyncHandler):
                 api.keep_converted_contacts(records, stream, members)
             entry["snapshotMemberSetFingerprint"] = member_set_fingerprint(members)
             writes.append((records, stream))
-            snapshots.append((segment_id, members, snapshot, sent))
+            snapshots.append((snapshot_id, members, snapshot, sent))
 
         inventory = inventory_batches(
             [entry for entry, _ in sources], urlsplit(api.origin).hostname, requested is None and complete, job_id, source="SALESFORCE"
@@ -235,5 +239,5 @@ class SalesforceSegmentSyncHandler(SegmentSyncHandler):
         for records, stream in writes:
             self._write_segment_records(records, stream)
         # A failed conversion lookup or output write must not advance any list's baseline before a retry.
-        for segment_id, members, snapshot, sent in snapshots:
-            self._save_membership_snapshot(segment_id, members, snapshot, sent)
+        for snapshot_id, members, snapshot, sent in snapshots:
+            self._save_membership_snapshot(snapshot_id, members, snapshot, sent)

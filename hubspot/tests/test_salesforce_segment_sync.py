@@ -70,6 +70,7 @@ class Org:
 def org(tmp_path, monkeypatch):
     monkeypatch.setenv("ROOT_DIR", str(tmp_path))
     monkeypatch.setenv("JOB_ID", "job")
+    monkeypatch.setenv("LIST_SYNC_FLOW_IDS", "LKILIiNQo")
     monkeypatch.setattr(sync, "TAP_RUN_CONFIG_PATH", str(tmp_path / "run.json"))
     (tmp_path / "source-config.json").write_text(json.dumps({
         "instance_url": "https://" + HOST, "access_token": "fresh", "connection_org_id": "organization"
@@ -85,7 +86,7 @@ def run(tmp_path, requested=None, **tenant):
             "cbx1_requested_segment_ids": requested, "access_token": "expired"
         }))
     (tmp_path / "tenant-config.json").write_text(json.dumps(tenant))
-    handler = etl._get_handler("salesforce", "tqFPVWsex", None, None, None, {})
+    handler = etl._get_handler("salesforce", "LKILIiNQo", None, None, None, {})
     handler.snapshot_dir = str(tmp_path / "snapshots")
     handler.output_dir = str(tmp_path / "output")
     Path(handler.output_dir).mkdir(exist_ok=True)
@@ -99,11 +100,12 @@ def run(tmp_path, requested=None, **tenant):
     return records[0][1]["data"], [(s, r["lookupKey"], r["data"]) for s, r in records[1:]]
 
 
-def test_dedicated_flow_is_read_only_and_does_not_change_crm_dispatch(monkeypatch):
+def test_shared_segment_flow_selects_its_connector_and_does_not_change_crm_dispatch(monkeypatch):
     monkeypatch.setenv("LIST_SYNC_FLOW_IDS", "LKILIiNQo")
     assert isinstance(etl._get_handler("salesforce", "AJ3x0LMYI", None, None, None, {}), SalesforceHandler)
+    assert isinstance(etl._get_handler("hubspot", "LKILIiNQo", None, None, None, {}), sync.HubSpotListSyncHandler)
     with pytest.raises(NotImplementedError):
-        etl._get_handler("salesforce", "tqFPVWsex", None, None, None, {}).handle_write()
+        etl._get_handler("salesforce", "LKILIiNQo", None, None, None, {}).handle_write()
 
 
 def test_inventory_contains_both_campaign_audiences_and_three_view_types(org, tmp_path):
@@ -311,3 +313,27 @@ def test_local_inventory_uses_the_working_directory_without_job_environment(org,
     monkeypatch.delenv("JOB_ID")
     inventory, _ = run(tmp_path)
     assert set(inventory["allListIds"]) == {CAMPAIGN, ACCOUNTS, *VIEWS}
+
+def test_shared_flow_keeps_snapshots_separate_even_when_both_crms_supply_the_same_id(org, tmp_path):
+    snapshots = str(tmp_path / "snapshots")
+    sync.write_list_snapshot(snapshots, "LKILIiNQo", CAMPAIGN, ["hubspotMember"])
+    _, records = run(tmp_path, [CAMPAIGN])
+    assert [stream for stream, _, _ in records] == [sync.MEMBERSHIP_FULL_BATCH_STREAM]
+    assert not run(tmp_path, [CAMPAIGN])[1]
+    assert sync.read_list_snapshot(snapshots, "LKILIiNQo", CAMPAIGN)["members"] == {"hubspotMember"}
+
+
+def test_count_query_preserves_order_by_inside_a_filter_literal(org, tmp_path, monkeypatch):
+    get = org.get
+
+    def quoted(path, query):
+        if "listviews/leads/" in path:
+            return {"query": "SELECT Name FROM Lead WHERE Name = 'new ORDER BY team' ORDER BY Name, Id"}
+        if query and query.startswith("SELECT COUNT() FROM Lead"):
+            assert query == "SELECT COUNT() FROM Lead WHERE Name = 'new ORDER BY team'"
+            return {"totalSize": 0, "records": [], "done": True}
+        return get(path, query)
+
+    monkeypatch.setattr(org, "get", quoted)
+    inventory, _ = run(tmp_path)
+    assert "leads" in inventory["allListIds"]

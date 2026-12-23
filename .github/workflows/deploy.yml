@@ -89,31 +89,16 @@ jobs:
         env:
           HOTGLUE_API_KEY: ${{ secrets.HOTGLUE_API_KEY }}
         run: |
-          # AJ3x0LMYI is a bidirectional flow. The ETL must be deployed to EACH supported
-          # connector's slot, not just hubspot — otherwise read/write jobs for the other
-          # connectors run whatever was last deployed (stale), which is how Salesforce writes
-          # silently ran old code.
-          deploy() {
-            echo "::group::Deploy ETL --flow $1 --tap $2"
-            npx -y @hotglue/cli@1.1.0 etl deploy \
-              --sourceFolder ./hubspot \
-              --env "$HOTGLUE_ENV" \
-              --flow "$1" \
-              --tap "$2" \
-              --apikey "$HOTGLUE_API_KEY"
-            echo "::endgroup::"
-          }
-          deploy AJ3x0LMYI hubspot
-          deploy AJ3x0LMYI salesforce
-          deploy LKILIiNQo hubspot
-
-          # A production deploy can precede promotion of the new flow from QA.
-          if [[ "$HOTGLUE_ENV" == "prod.different.ai" ]]; then
-            flows=$(npx -y @hotglue/cli@1.1.0 flows list --env "$HOTGLUE_ENV" --apikey "$HOTGLUE_API_KEY" --json)
-            promoted=$(jq 'any(.[]; .id == "tqFPVWsex")' <<<"$flows")
-            if [[ "$promoted" == "false" ]]; then
-              echo "::notice::Salesforce Segment Sync is waiting for promotion to production"
-              exit 0
-            fi
-          fi
-          deploy tqFPVWsex salesforce
+          # Each connector runs its own copy of the script, even when it shares the flow.
+          for FLOW in AJ3x0LMYI LKILIiNQo; do
+            for TAP in hubspot salesforce; do
+              echo "::group::Deploy ETL --flow $FLOW --tap $TAP"
+              npx -y @hotglue/cli@1.1.0 etl deploy \
+                --sourceFolder ./hubspot \
+                --env "$HOTGLUE_ENV" \
+                --flow "$FLOW" \
+                --tap "$TAP" \
+                --apikey "$HOTGLUE_API_KEY"
+              echo "::endgroup::"
+            done
+          done
