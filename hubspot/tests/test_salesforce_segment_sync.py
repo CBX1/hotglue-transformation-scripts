@@ -228,13 +228,18 @@ def test_salesforce_rejects_untrusted_instance_and_hides_filter_values_on_auth_f
         api.query("sensitive filter")
 
 
-def test_full_resync_retains_a_contact_already_on_the_campaign_when_a_lead_converts(org, tmp_path):
+@pytest.mark.parametrize(("options", "member_key", "fingerprint_key"), [
+    ({}, "addedMemberIds", "newMemberSetFingerprint"),
+    ({"cbx1_salesforce_full_resync_list_ids": [CAMPAIGN]}, "memberIds", "fullMemberSetFingerprint"),
+])
+def test_conversion_into_a_contact_already_in_the_campaign(org, tmp_path, options, member_key, fingerprint_key):
     run(tmp_path, [CAMPAIGN])
     org.members = [{"ContactId": "person"}]
     org.converted = [{"ConvertedContactId": "person"}]
-    _, records = run(tmp_path, [CAMPAIGN], cbx1_salesforce_full_resync_list_ids=[CAMPAIGN])
+    _, records = run(tmp_path, [CAMPAIGN], **options)
     removal = next(row for _, _, row in records if row.get("removedMemberIds"))
-    assert removal["memberIds"] == ["person"] and removal["removedMemberIds"] == ["lead"]
+    assert removal[member_key] == ["person"] and removal["removedMemberIds"] == ["lead"]
+    assert records[-1][2][fingerprint_key] == sync.member_set_fingerprint({"person"})
 
 
 def test_empty_campaign_has_a_complete_delivery_then_sends_no_changes_after_confirmation(org, tmp_path):
