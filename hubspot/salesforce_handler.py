@@ -91,22 +91,28 @@ class SalesforceHandler(BaseETLHandler):
         address = ["Street", "City", "State", "PostalCode", "Country"]
         streams = set(self.list_available_streams())
         for stream, kinds in (
-            ("accounts", [("Account", "001", ["Name", "Description", "Industry", "NumberOfEmployees"])]),
-            ("contacts", [("Contact", "003", person + address + ["Department"]),
-                          ("Lead", "00Q", person + address + ["Company", "Website", "Status"])]),
+            ("accounts", [("Account", ["Name", "Description", "Industry", "NumberOfEmployees"])]),
+            ("contacts", [("Contact", person + address + ["Department"]),
+                          ("Lead", person + address + ["Company", "Website", "Status"])]),
         ):
             if stream not in streams:
                 continue
             rows = self.get_stream_data(stream)
-            if rows is None or rows.empty or not {"crmSystem", "crmAssociationId", "id"}.issubset(rows.columns):
+            required = {"crmSystem", "crmAssociationId", "id"}
+            if stream == "contacts":
+                required.add("crmAssociationType")
+            if rows is None or rows.empty or not required.issubset(rows.columns):
                 logger.info("Skipping %s: no rows with Salesforce identity columns", stream)
                 continue
-            has_id = rows["id"].astype("string").str.strip().ne("")
-            for kind, prefix, fields in kinds:
-                valid = rows["crmAssociationId"].astype("string").str.fullmatch(
-                    prefix + r"[a-zA-Z0-9]{12}(?:[a-zA-Z0-9]{3})?", na=False
-                )
-                linked = rows.loc[valid & (rows["crmSystem"] == "SALESFORCE") & has_id]
+            linked_rows = rows.loc[
+                (rows["crmSystem"] == "SALESFORCE")
+                & rows["id"].astype("string").str.strip().ne("")
+                & rows["crmAssociationId"].astype("string").str.strip().ne("")
+            ]
+            for kind, fields in kinds:
+                linked = linked_rows
+                if stream == "contacts":
+                    linked = linked_rows.loc[linked_rows["crmAssociationType"] == kind]
                 logger.info("Linked %s records: %d of %d %s", kind, len(linked), len(rows), stream)
                 if linked.empty:
                     continue
