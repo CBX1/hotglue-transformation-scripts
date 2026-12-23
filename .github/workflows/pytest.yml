@@ -50,7 +50,7 @@ jobs:
       # sonar.ci.autoconfig.disabled=true turns off the scanner's CI auto-detection.
       - name: SonarQube scan and quality gate
         # Fork and Dependabot PRs get no repository secrets, so they run the tests only.
-        if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]')
+        if: github.event_name != 'pull_request' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]')
         uses: sonarsource/sonarqube-scan-action@e805d875275f728fac1885b413934be6d7c63f65 # v8.4.1
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
@@ -58,4 +58,4 @@ jobs:
         with:
           # Only a PR waits for the gate: on main it also counts older code, and failing there blocks nothing.
           args: >
-            ${{ github.event_name == 'pull_request' && format('-Dsonar.qualitygate.wait=true -Dsonar.qualitygate.timeout=300 -Dsonar.pullrequest.key={0} -Dsonar.pullrequest.branch={1} -Dsonar.pullrequest.base={2}', github.event.pull_request.number, github.head_ref, github.base_ref) || '' }}
+            ${{ github.event_name == 'pull_request' && format('-Dsonar.qualitygate.wait=true -Dsonar.qualitygate.timeout=300 -Dsonar.pullrequest.key={0} "-Dsonar.pullrequest.branch={1}" "-Dsonar.pullrequest.base={2}"', github.event.pull_request.number, github.head_ref, github.base_ref) || '' }}
