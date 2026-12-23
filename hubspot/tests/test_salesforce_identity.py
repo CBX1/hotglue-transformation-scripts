@@ -10,15 +10,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from salesforce_handler import SalesforceHandler  # noqa: E402
 
 
-def read(tmp_path, streams, mapping=None):
+def read(tmp_path, streams, mapping=None, snapshots=None):
     for sub in ("sync-output", "snapshots", "etl-output"):
-        (tmp_path / sub).mkdir()
+        (tmp_path / sub).mkdir(parents=True)
     for name, rows in streams.items():
         pd.DataFrame(rows).to_parquet(tmp_path / "sync-output" / f"{name}-20260101T000000.parquet")
     handler = SalesforceHandler(
         connector_id="salesforce", flow_id="crm", reader=gs.Reader(str(tmp_path / "sync-output")),
         mapping_for_flow=mapping, stream_name_mapping=None, input_dir=str(tmp_path / "sync-output"),
-        snapshot_dir=str(tmp_path / "snapshots"), output_dir=str(tmp_path / "etl-output"),
+        snapshot_dir=str(snapshots or tmp_path / "snapshots"), output_dir=str(tmp_path / "etl-output"),
     )
     handler.handle_read()
     messages = map(json.loads, (tmp_path / "etl-output" / "data.singer").read_text().splitlines())
@@ -132,3 +132,156 @@ def test_singer_keeps_identity_fields_after_the_first_row(tmp_path, linked_first
     assert people["003D"]["salesforceIdentityConflict"] is True
     assert people["00QD"]["salesforceIdentityConflict"] is True
     assert people["00QD"]["Company"] == "Example"
+
+
+OPPORTUNITY = {
+    "Id": "006A", "Name": "Renewal", "StageName": "Prospecting", "AccountId": "001A",
+    "IsClosed": False, "IsWon": False, "IsDeleted": False, "CloseDate": "2027-01-12",
+    "Amount": 1250.50, "NextStep": "Demo",
+}
+ROLE = {"Id": "00KA", "OpportunityId": "006A", "ContactId": "003C", "IsPrimary": True, "Role": "Buyer"}
+
+
+def test_deals_and_roles_follow_their_endpoints_in_singer(tmp_path):
+    rows = read(tmp_path, {
+        "OpportunityContactRole": [ROLE], "Opportunity": [OPPORTUNITY], "Contact": [CONTACT],
+        "Account": [{"Id": "001A", "Website": "https://example.org"}],
+    })
+    assert [stream for stream, _ in rows] == [
+        "accounts", "contacts", "deals", "associations_deals_companies", "associations_deals_contacts"
+    ]
+    deal, company, contact = [row for _, row in rows[2:]]
+    assert deal["lookupKey"] == deal["sourceRecordId"] == "006A"
+    assert deal["data"]["Amount"] == 1250.50
+    assert deal["data"]["IsLost"] is False
+    assert deal["data"]["NextStep"] == "Demo"
+    for link, endpoint in [(company, "001A"), (contact, "003C")]:
+        assert link["lookupKey"] == link["data"]["lookupKey"] == link["sourceRecordId"]
+        assert link["data"]["from_id"] == "006A" and link["data"]["to_id"] == endpoint
+        assert link["data"]["isPrimary"] is True
+        assert link["data"]["source"] == link["source"] == "SALESFORCE"
+    assert company["lookupKey"] == "salesforce:account:006A"
+    assert contact["lookupKey"] == "salesforce:role:00KA"
+    assert contact["data"]["roleLabel"] == "Buyer"
+
+
+def test_deal_stage_flags_and_deletions_are_preserved(tmp_path):
+    rows = read(tmp_path, {"Opportunity": [
+        dict(OPPORTUNITY, IsClosed="true", IsWon="false", IsDeleted="false"),
+        dict(OPPORTUNITY, Id="006B", IsClosed="true", IsWon="true", IsDeleted="true"),
+    ]})
+    lost, won = [row["data"] for stream, row in rows if stream == "deals"]
+    assert lost["IsLost"] is True and lost["IsDeleted"] is False
+    assert won["IsLost"] is False and won["IsWon"] is True and won["IsDeleted"] is True
+
+
+def test_role_delta_preserves_unrelated_roles_and_reports_explicit_removals(tmp_path):
+    rows = read(tmp_path, {"OpportunityContactRole": [
+        dict(ROLE, IsDeleted="false", IsPrimary="false"),
+        {"Id": "00KB", "IsDeleted": "true"},
+    ]})
+    assert [stream for stream, _ in rows] == ["associations_deals_contacts"] * 2
+    assert rows[0][1]["data"]["isPrimary"] is False
+    assert rows[1][1]["lookupKey"] == "salesforce:role:00KB"
+    assert rows[1][1]["data"]["IsDeleted"] is True
+
+
+def test_account_changes_keep_the_same_link_key_and_explicit_null_detaches(tmp_path):
+    for index, account in enumerate(["001A", "001B", None]):
+        folder = tmp_path / str(index)
+        folder.mkdir()
+        rows = read(folder, {"Opportunity": [dict(OPPORTUNITY, AccountId=account)]})
+        assert rows[1][1]["lookupKey"] == "salesforce:account:006A"
+        assert rows[1][1]["data"]["IsDeleted"] is (account is None)
+
+
+def test_missing_account_column_never_erases_an_existing_link(tmp_path):
+    rows = read(tmp_path, {"Opportunity": [{"Id": "006A", "Name": "Partial"}]})
+    assert [stream for stream, _ in rows] == ["deals"]
+    assert rows[0][1]["data"].get("IsLost") is None
+
+
+def test_role_and_opportunity_respect_the_selected_streams(tmp_path):
+    rows = read(tmp_path, {"Opportunity": [OPPORTUNITY], "OpportunityContactRole": [ROLE]},
+                {"deals/Opportunity": {}})
+    assert [stream for stream, _ in rows] == ["deals", "associations_deals_companies"]
+
+
+@pytest.mark.parametrize("stream, row", [
+    ("Opportunity", {"Id": ""}), ("OpportunityContactRole", dict(ROLE, ContactId=None)),
+    ("OpportunityContactRole", dict(ROLE, OpportunityId=" ")),
+])
+def test_missing_salesforce_ids_fail_before_creating_broken_links(tmp_path, stream, row):
+    with pytest.raises(ValueError, match="missing"):
+        read(tmp_path, {stream: [row]})
+
+
+@pytest.mark.parametrize("deleted_first", [True, False])
+def test_mixed_role_deletions_and_rows_without_deleted_flag(tmp_path, deleted_first):
+    records = [{"Id": "00KB", "IsDeleted": True}, ROLE]
+    rows = read(tmp_path, {"OpportunityContactRole": records if deleted_first else records[::-1]})
+    links = {row["lookupKey"]: row["data"] for _, row in rows}
+    assert links["salesforce:role:00KB"]["IsDeleted"] is True
+    assert links["salesforce:role:00KA"]["to_id"] == "003C"
+    assert links["salesforce:role:00KA"]["IsDeleted"] is False
+
+
+def test_existing_person_mapping_does_not_hide_newly_enabled_opportunities(tmp_path):
+    rows = read(tmp_path, {"Opportunity": [OPPORTUNITY], "OpportunityContactRole": [ROLE], "Lead": [LEAD]},
+                {"accounts/Account": {}, "contacts/Contact": {}})
+    assert [stream for stream, _ in rows] == ["deals", "associations_deals_companies", "associations_deals_contacts"]
+
+
+def test_same_account_different_opportunities_keep_latest_version_per_opportunity(tmp_path):
+    rows = read(tmp_path, {"Opportunity": [
+        dict(OPPORTUNITY, SystemModstamp="2026-10-22", Amount=2400),
+        dict(OPPORTUNITY, Id="006B", SystemModstamp="2026-10-21"),
+        dict(OPPORTUNITY, SystemModstamp="2026-10-20"),
+    ]})
+    assert {row["lookupKey"]: row["data"]["Amount"] for stream, row in rows if stream == "deals"} == {
+        "006A": 2400, "006B": 1250.50
+    }
+    assert {row["lookupKey"] for stream, row in rows if stream == "associations_deals_companies"} == {
+        "salesforce:account:006A", "salesforce:account:006B"
+    }
+
+
+def test_close_date_and_salesforce_timestamp_formats(tmp_path):
+    from datetime import date
+    record = dict(OPPORTUNITY, CloseDate=date(2027, 1, 12), CreatedDate="2026-10-20T12:30:00.000+0000",
+                  LastModifiedDate=pd.Timestamp("2026-10-21T12:30:00Z"))
+    data = read(tmp_path, {"Opportunity": [record]})[0][1]["data"]
+    assert data["CloseDate"] == "2027-01-12"
+    assert data["CreatedDate"] == "2026-10-20T12:30:00.000+00:00"
+    assert data["LastModifiedDate"] == "2026-10-21T12:30:00+00:00"
+
+
+def test_deal_owner_is_resolved_across_deltas_without_copying_unrelated_user_fields(tmp_path):
+    owner = {"Id": "005A", "Email": "jo@example.org", "Name": "Jo", "Phone": "private"}
+    opportunity = dict(OPPORTUNITY, OwnerId="005A")
+    first = read(tmp_path, {"Opportunity": [opportunity], "User": [owner]})
+    assert first[0][1]["data"]["crmOwnerName"] == "Jo"
+    assert "Phone" not in first[0][1]["data"]
+    update = read(tmp_path / "next", {"Opportunity": [dict(opportunity, Amount=350)]}, snapshots=tmp_path / "snapshots")
+    assert update[0][1]["data"]["crmOwnerEmail"] == owner["Email"]
+
+
+@pytest.mark.parametrize("dated, expected", [(False, "125"), (True, "100")])
+def test_deal_currency_uses_the_exchange_rate_at_close_when_available(tmp_path, dated, expected):
+    inputs = {
+        "Opportunity": [dict(OPPORTUNITY, Amount=100, CurrencyIsoCode="EUR", CloseDate="2026-09-01")],
+        "CurrencyType": [{"Id": "01LA", "IsoCode": "EUR", "ConversionRate": 0.8, "IsCorporate": False}],
+    }
+    if dated:
+        inputs["DatedConversionRate"] = [
+            {"Id": "04TA", "IsoCode": "EUR", "ConversionRate": 0.7, "StartDate": "2026-01-01", "NextStartDate": "2026-09-01"},
+            {"Id": "04TB", "IsoCode": "EUR", "ConversionRate": 1, "StartDate": "2026-09-01", "NextStartDate": None},
+        ]
+    data = read(tmp_path, inputs)[0][1]["data"]
+    assert data["Amount"] == 100
+    assert data["AmountInCompanyCurrency"] == expected
+
+
+def test_unavailable_currency_rate_cannot_corrupt_totals(tmp_path):
+    with pytest.raises(ValueError, match="conversion rate"):
+        read(tmp_path, {"Opportunity": [dict(OPPORTUNITY, Amount=100, CurrencyIsoCode="EUR")]})

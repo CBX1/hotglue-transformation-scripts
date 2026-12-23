@@ -8,8 +8,12 @@ This module implements the Salesforce-specific logic for both read and write ope
 including the Contact/Lead split functionality and field mapping transformations.
 """
 
+import json
 import logging
+import os
 import re
+from datetime import date
+from decimal import Decimal
 from typing import Dict, Optional
 
 import gluestick as gs
@@ -65,7 +69,8 @@ class SalesforceHandler(BaseETLHandler):
         attach Contacts to their Account (the snapshot is empty until accounts sync).
         """
         if not self.mapping_for_flow:
-            raise ValueError("No write mapping found for Salesforce flow")
+            self._write_linked_records()
+            return
 
         streams = self.list_available_streams()
         logger.info(f"Salesforce write: evaluating {len(streams)} streams")
@@ -78,6 +83,77 @@ class SalesforceHandler(BaseETLHandler):
                 self._handle_accounts_write()
             else:
                 logger.info(f"Salesforce write: skipping unsupported stream '{stream}' by policy")
+
+    def _write_linked_records(self) -> None:
+        # The backend defaults already use Salesforce field names. A Contact without
+        # an Account is still a Contact, and a linked Lead stays a Lead until conversion.
+        person = ["FirstName", "LastName", "Email", "Phone", "MobilePhone", "Title", "Salutation"]
+        address = ["Street", "City", "State", "PostalCode", "Country"]
+        streams = set(self.list_available_streams())
+        for stream, kinds in (
+            ("accounts", [("Account", ["Name", "Description", "Industry", "NumberOfEmployees"])]),
+            ("contacts", [("Contact", person + address + ["Department"]),
+                          ("Lead", person + address + ["Company", "Website", "Status"])]),
+        ):
+            if stream not in streams:
+                continue
+            rows = self.get_stream_data(stream)
+            required = {"crmSystem", "crmAssociationId", "id"}
+            if stream == "contacts":
+                required.add("crmAssociationType")
+            if rows is None or rows.empty or not required.issubset(rows.columns):
+                logger.info("Skipping %s: no rows with Salesforce identity columns", stream)
+                continue
+            linked_rows = rows.loc[
+                (rows["crmSystem"] == "SALESFORCE")
+                & rows["id"].astype("string").str.strip().ne("")
+                & rows["crmAssociationId"].astype("string").str.strip().ne("")
+            ]
+            for kind, fields in kinds:
+                linked = linked_rows
+                if stream == "contacts":
+                    linked = linked_rows.loc[linked_rows["crmAssociationType"] == kind]
+                logger.info("Linked %s records: %d of %d %s", kind, len(linked), len(rows), stream)
+                if linked.empty:
+                    continue
+                mapping = {key: key for key in fields if key in linked}
+                if kind == "Contact":
+                    mapping.update({key: "Mailing" + key for key in address if key in linked})
+                if not mapping:
+                    continue
+                out = linked[["id", "crmAssociationId", *mapping]].rename(
+                    columns={"id": "externalId", "crmAssociationId": "Id", **mapping}
+                )
+                out = out.dropna(subset=list(mapping.values()), how="all")
+                if out.empty:
+                    continue
+                changed = gs.drop_redundant(
+                    out.copy(), f"{kind}_{self.flow_id}.content", self.snapshot_dir,
+                    pk=["externalId"], use_csv=True,
+                )
+                sent = self.read_snapshot(kind)
+                job_id = os.environ.get("JOB_ID")
+                attempts = f"{kind}_{self.flow_id}.attempts"
+                if job_id and sent is not None:
+                    # The content hash advances before the target writes. An older success
+                    # for this ID cannot acknowledge the latest edit after a partial failure.
+                    previous = gs.read_snapshots(attempts, self.snapshot_dir)
+                    if previous is not None:
+                        jobs = previous.set_index("externalId")["jobId"].to_dict()
+                        # A target snapshot stores JobIds as a JSON array of strings.
+                        acknowledged = [
+                            row.InputId not in jobs
+                            or json.dumps(jobs[row.InputId]) in str(getattr(row, "JobIds", ""))
+                            for row in sent.itertuples()
+                        ]
+                        sent = sent.loc[acknowledged]
+                pending = drop_sent_records(stream, out, sent, changed)
+                if job_id and not pending.empty:
+                    gs.snapshot_records(
+                        pending[["externalId"]].assign(jobId=job_id), attempts, self.snapshot_dir,
+                        pk="externalId", use_csv=True,
+                    )
+                self.write_to_singer(pending, kind)
 
     def _handle_accounts_write(self) -> None:
         """
@@ -283,7 +359,11 @@ class SalesforceHandler(BaseETLHandler):
         # Read mappings live in Different. The tenant block still controls outbound writes.
         streams = set(self.list_available_streams())
         if self.mapping_for_flow:
-            streams.intersection_update(key.split("/")[-1] for key in self.mapping_for_flow)
+            selected = {key.split("/")[-1] for key in self.mapping_for_flow}
+            # Older tenant mappings cover only people and accounts. HotGlue selects the new streams.
+            if selected.isdisjoint({"Opportunity", "OpportunityContactRole"}):
+                selected.update({"Opportunity", "OpportunityContactRole"})
+            streams.intersection_update(selected | {"User", "CurrencyType", "DatedConversionRate"})
         if "Account" in streams:
             self._write_read_output(self._process_read_stream("Account", "accounts"), "accounts")
 
@@ -294,6 +374,131 @@ class SalesforceHandler(BaseETLHandler):
         people = [frame for frame in people if not frame.empty]
         if people:
             self._write_read_output(self._resolve_people(pd.concat(people, ignore_index=True)), "contacts")
+
+        lookups = {}
+        for stream, fields in (
+            ("User", ["Name", "Email"]),
+            ("CurrencyType", ["IsoCode", "ConversionRate"]),
+            ("DatedConversionRate", ["IsoCode", "ConversionRate", "StartDate", "NextStartDate"]),
+        ):
+            # A changed Opportunity can arrive long after its owner or exchange rate.
+            key = f"salesforce_{stream}_{self.flow_id}"
+            if stream in streams:
+                lookup = self._deal_rows(stream)
+                if not lookup.empty:
+                    lookups[stream] = gs.snapshot_records(
+                        lookup.reindex(columns=["Id", *fields]), key, self.snapshot_dir, pk="Id", use_csv=True
+                    )
+            if "Opportunity" in streams and stream not in lookups:
+                lookups[stream] = gs.read_snapshots(key, self.snapshot_dir)
+        if "Opportunity" in streams:
+            self._read_opportunities(self._deal_rows("Opportunity"), lookups)
+        if "OpportunityContactRole" in streams:
+            self._read_contact_roles(self._deal_rows("OpportunityContactRole"))
+
+    def _deal_rows(self, stream: str) -> pd.DataFrame:
+        rows = self.get_stream_data(stream).copy()
+        if rows.empty:
+            return rows
+        if "Id" not in rows or rows["Id"].fillna("").astype(str).str.strip().eq("").any():
+            raise ValueError(f"Salesforce {stream} missing Id")
+        for key in ("IsClosed", "IsWon", "IsDeleted", "IsPrimary"):
+            if key in rows:
+                rows[key] = rows[key].map(lambda v: v.lower() == "true" if isinstance(v, str) else v)
+        if "SystemModstamp" in rows:
+            rows = rows.sort_values("SystemModstamp", kind="stable", na_position="first")
+        return rows.drop_duplicates("Id", keep="last").copy()
+
+    @staticmethod
+    def _company_amounts(rows, currencies, dated):
+        rates = {} if currencies is None else currencies.set_index("IsoCode")["ConversionRate"].to_dict()
+        periods = {}
+        if dated is not None:
+            for row in dated.itertuples():
+                periods.setdefault(row.IsoCode, []).append(row)
+
+        def convert(row):
+            amount, code = row["Amount"], row["CurrencyIsoCode"]
+            if pd.isna(amount) or pd.isna(code):
+                return None
+            rate = rates.get(code)
+            close = str(row.get("CloseDate", ""))[:10]
+            for period in periods.get(code, []):
+                if str(period.StartDate)[:10] <= close and (
+                    pd.isna(period.NextStartDate) or close < str(period.NextStartDate)[:10]
+                ):
+                    rate = period.ConversionRate
+                    break
+            if pd.isna(rate) or float(rate) <= 0:
+                raise ValueError(f"Salesforce Opportunity missing conversion rate for {code}")
+            return format(Decimal(str(amount)) / Decimal(str(rate)), "f")
+
+        return rows.apply(convert, axis=1)
+
+    def _read_opportunities(self, rows: pd.DataFrame, lookups: Dict) -> None:
+        if rows.empty:
+            return
+        for field in ("CreatedDate", "LastModifiedDate", "CloseDate"):
+            if field in rows:
+                rows[field] = rows[field].map(self._iso_date)
+        owners = lookups["User"]
+        if "OwnerId" in rows and owners is not None and not owners.empty:
+            owners = owners.set_index("Id")
+            rows["crmOwnerName"] = rows["OwnerId"].map(owners["Name"])
+            rows["crmOwnerEmail"] = rows["OwnerId"].map(owners["Email"])
+        if "CurrencyIsoCode" in rows and "Amount" in rows:
+            rows["AmountInCompanyCurrency"] = self._company_amounts(
+                rows, lookups["CurrencyType"], lookups["DatedConversionRate"]
+            )
+        if "IsClosed" in rows and "IsWon" in rows:
+            rows["IsLost"] = rows["IsClosed"].astype("boolean") & ~rows["IsWon"].astype("boolean")
+        self._write_read_output(self._wrap_records_with_metadata(
+            rows, "deals", source="SALESFORCE", id_field="Id", lookup_field="Id"
+        ), "deals")
+        if "AccountId" not in rows:
+            return
+        # An Opportunity has one account slot. Keying on the account would leave a
+        # second primary link behind whenever the opportunity moves to a new account.
+        links = pd.DataFrame({
+            "lookupKey": "salesforce:account:" + rows["Id"],
+            "from_id": rows["Id"],
+            "to_id": rows["AccountId"],
+            "isPrimary": True,
+            "IsDeleted": rows["AccountId"].fillna("").astype(str).str.strip().eq(""),
+        })
+        self._write_deal_links(links, "associations_deals_companies")
+
+    @staticmethod
+    def _iso_date(value):
+        if pd.isna(value):
+            return None
+        if isinstance(value, date):
+            return value.isoformat()
+        return re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", str(value))
+
+    def _read_contact_roles(self, roles: pd.DataFrame) -> None:
+        if roles.empty:
+            return
+        deleted = roles.get("IsDeleted", pd.Series(False, index=roles.index)).eq(True).fillna(False)
+        active = roles.loc[~deleted]
+        for key in ("OpportunityId", "ContactId"):
+            if not active.empty and (key not in active or active[key].fillna("").astype(str).str.strip().eq("").any()):
+                raise ValueError(f"Salesforce OpportunityContactRole missing {key}")
+        # A role can change contacts, and its deletion delta may carry only the role Id.
+        links = pd.DataFrame({
+            "lookupKey": "salesforce:role:" + roles["Id"],
+            "from_id": roles.get("OpportunityId"),
+            "to_id": roles.get("ContactId"),
+            "isPrimary": roles.get("IsPrimary"),
+            "roleLabel": roles.get("Role"),
+            "IsDeleted": deleted,
+        })
+        self._write_deal_links(links, "associations_deals_contacts")
+
+    def _write_deal_links(self, links: pd.DataFrame, stream: str) -> None:
+        self._write_read_output(self._wrap_records_with_metadata(
+            links, stream, source="SALESFORCE", id_field="lookupKey", lookup_field="lookupKey"
+        ), stream)
 
     @staticmethod
     def _resolve_people(people: pd.DataFrame) -> pd.DataFrame:
@@ -481,9 +686,9 @@ class SalesforceHandler(BaseETLHandler):
             stream_name: Name of the output stream
         """
         schema = None
-        if stream_name == "contacts" and not df.empty:
-            # GlueStick infers nested fields from the first row only. Later rows
-            # can carry Lead-only fields, conversion aliases, or conflict flags.
+        if stream_name != "accounts" and not df.empty:
+            # GlueStick infers nested fields from the first row only. A deleted
+            # role or a Contact can lack fields present on later rows.
             sample = df.iloc[0].to_dict()
             fields = {}
             for row in df["data"]:
