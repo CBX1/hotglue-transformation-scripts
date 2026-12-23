@@ -102,6 +102,13 @@ class Salesforce:
             counts.update({row["CampaignId"]: row["size"] for row in groups})
         return counts
 
+    def campaign_people(self, campaign_id, limit):
+        count, rows = self.query(
+            "SELECT ContactId, LeadId FROM CampaignMember "
+            f"WHERE CampaignId = '{campaign_id}' AND (LeadId != null OR ContactId != null)", limit
+        )
+        return count, {_id(row.get("ContactId") or row["LeadId"]) for row in rows}
+
     def campaigns(self, requested, scope, limit):
         _, campaigns = self.query("SELECT Id, Name, NumberOfLeads, NumberOfContacts FROM Campaign")
         if not campaigns:
@@ -115,24 +122,21 @@ class Salesforce:
                 count = row["NumberOfLeads"] + row["NumberOfContacts"]
                 members = set()
                 if campaign_id in scope:
-                    count, rows = self.query(
-                        "SELECT ContactId, LeadId FROM CampaignMember "
-                        f"WHERE CampaignId = '{campaign_id}' AND (LeadId != null OR ContactId != null)", limit
-                    )
-                    members = {_id(r.get("ContactId") or r["LeadId"]) for r in rows}
+                    count, members = self.campaign_people(campaign_id, limit)
                 yield _entry(campaign_id, row["Name"], "Contact", "Campaign", count), members
 
             account_id = campaign_id + ":Account"
-            if accounts_enabled and (requested is None or account_id in requested):
-                count = counts.get(campaign_id, 0)
-                members = set()
-                if account_id in scope:
-                    count, rows = self.query(
-                        f"SELECT AccountId FROM CampaignMember WHERE CampaignId = '{campaign_id}' AND AccountId != null",
-                        limit,
-                    )
-                    members = {_id(r["AccountId"]) for r in rows}
-                yield _entry(account_id, row["Name"] + " (Accounts)", "Account", "Campaign", count), members
+            if not accounts_enabled or (requested is not None and account_id not in requested):
+                continue
+            count = counts.get(campaign_id, 0)
+            members = set()
+            if account_id in scope:
+                count, rows = self.query(
+                    f"SELECT AccountId FROM CampaignMember WHERE CampaignId = '{campaign_id}' AND AccountId != null",
+                    limit,
+                )
+                members = {_id(r["AccountId"]) for r in rows}
+            yield _entry(account_id, row["Name"] + " (Accounts)", "Account", "Campaign", count), members
 
     def keep_converted_contacts(self, records, stream, members):
         # A conversion can span batches, or the Contact can already belong to this Campaign. Reassert
@@ -199,6 +203,9 @@ class SalesforceSegmentSyncHandler(SegmentSyncHandler):
         inventory = inventory_batches(
             [entry for entry, _ in sources], urlsplit(api.origin).hostname, requested is None, job_id, source="SALESFORCE"
         )
+        self._write_delivery(inventory, writes, snapshots)
+
+    def _write_delivery(self, inventory, writes, snapshots):
         self._write_segment_records(inventory, SEGMENTS_STREAM)
         for records, stream in writes:
             self._write_segment_records(records, stream)
