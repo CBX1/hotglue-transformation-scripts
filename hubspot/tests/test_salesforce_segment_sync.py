@@ -45,7 +45,10 @@ class Org:
         self.queries.append(query)
         if " FROM CampaignMember" in query:
             if "GROUP BY" in query:
-                return _page([{"CampaignId": CAMPAIGN, "size": 1}])
+                group = {"CampaignId": CAMPAIGN, "size": len(self.members)}
+                if "COUNT(AccountId)" in query:
+                    group["accounts"] = sum(bool(r.get("AccountId")) for r in self.members)
+                return _page([group])
             if "SELECT AccountId" in query:
                 return _page([row for row in self.members if row.get("AccountId")])
             return _page([r for r in self.members if r.get("ContactId") or r.get("LeadId")])
@@ -56,6 +59,9 @@ class Org:
             return _page([{"Id": k, "Name": "My " + v, "SobjectType": v} for k, v in self.views.items()])
         if "ConvertedContactId" in query:
             return _page(self.converted)
+        if query.startswith("SELECT COUNT() FROM "):
+            assert query.endswith("WHERE Name != null")
+            return {"records": [], "totalSize": 2450, "done": True}
         assert query.startswith("SELECT Id FROM ") and "WHERE Name != null ORDER BY Name" in query
         return _page([{"Id": query.split()[3] + "1"}])
 
@@ -269,3 +275,39 @@ def test_network_failure_does_not_log_salesforce_view_filters(monkeypatch):
     with pytest.raises(RuntimeError, match="Salesforce segment read failed") as ex:
         api.query("private")
     assert "private" not in str(ex.value)
+
+def test_inventory_counts_one_converted_person_and_does_not_page_unselected_views(org, tmp_path):
+    org.campaigns[0].update(NumberOfLeads=None, NumberOfContacts=2)
+    org.members = [{"LeadId": "past", "ContactId": "present"}, {"AccountId": "company"}]
+    inv, rows = run(tmp_path, cbx1_salesforce_segment_ids=["contacts"])
+    counts = {item["sourceSegmentId"]: item["sourceMemberCount"] for item in inv["lists"]}
+    assert counts == {CAMPAIGN: 1, ACCOUNTS: 1, "leads": 2450, "accounts": 2450, "contacts": 1}
+    assert [key for _, key, _ in rows] == ["contacts"]
+    assert len([q for q in org.queries if q.startswith("SELECT COUNT()")]) == 2
+    assert not any(q.startswith(("SELECT Id FROM Lead ", "SELECT Id FROM Account ")) for q in org.queries)
+
+
+def test_inaccessible_unselected_view_keeps_imports_running_without_sweeping(org, tmp_path, monkeypatch):
+    get = org.get
+
+    def unavailable(path, query):
+        if "listviews/leads/" in path:
+            raise RuntimeError("source unavailable")
+        return get(path, query)
+
+    monkeypatch.setattr(org, "get", unavailable)
+    inventory, rows = run(tmp_path, cbx1_salesforce_segment_ids=[CAMPAIGN])
+    assert "allListIds" not in inventory
+    assert {r["sourceSegmentId"] for r in inventory["lists"]} == {CAMPAIGN, ACCOUNTS, "contacts", "accounts"}
+    assert [k for _, k, _ in rows] == [CAMPAIGN]
+    with pytest.raises(RuntimeError, match="source unavailable"):
+        run(tmp_path, ["leads"])
+    assert not (tmp_path / "output" / "data.singer").exists()
+
+
+def test_local_inventory_uses_the_working_directory_without_job_environment(org, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("ROOT_DIR")
+    monkeypatch.delenv("JOB_ID")
+    inventory, _ = run(tmp_path)
+    assert set(inventory["allListIds"]) == {CAMPAIGN, ACCOUNTS, *VIEWS}
