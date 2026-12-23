@@ -12,8 +12,8 @@ Covers the four contracts cbx1-target-hotglue and the CBX1 backend depend on:
     backend mirrors ``archived`` to ``isDeleted``.
   * Contact ``associatedcompanyid`` (HubSpot id) resolves to ``accountId`` (CBX1
     UUID) through the accounts snapshot, and degrades to null when it can't.
-  * A flow with no tenant mapping still emits the pass-through streams (forms,
-    association edges) while skipping the mapped CRM streams.
+  * Every stream is emitted under its fixed name whether or not the tenant has a
+    mapping block; stream names in the block are ignored.
 
 The end-to-end tests drive handle_read against parquet files in a tmp dir and
 parse the real ``data.singer`` it writes — no network, no committed fixtures.
@@ -22,7 +22,6 @@ Run via pytest:  pytest hubspot/tests/test_hubspot_read_path.py
 """
 
 import json
-import logging
 import os
 import sys
 
@@ -36,7 +35,8 @@ from hubspot_handler import HubSpotHandler  # noqa: E402
 
 FLOW_ID = "AJ3x0LMYI"
 
-# Same shape as the committed snapshots/tenant-config.json for a HubSpot read.
+# Same shape as the committed snapshots/tenant-config.json for a HubSpot read. The
+# deal_*_links names must not reach the output: the ETL ignores stream names in the block.
 READ_MAPPING = {
     "accounts/companies": {"name": "name", "domain": "domain"},
     "contacts/contacts": {"email": "email", "firstName": "firstname"},
@@ -106,6 +106,7 @@ def _handler() -> HubSpotHandler:
     """A handler with no reader/mapping — for methods that only touch the frame."""
     handler = HubSpotHandler.__new__(HubSpotHandler)
     handler.stream_name_mapping = {}
+    handler.mapping_for_flow = {}
     return handler
 
 
@@ -448,12 +449,11 @@ def test_handle_read_emits_null_account_ids_when_no_snapshot_exists(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# 4. Flow with no tenant mapping: only pass-through streams are processed
+# 4. Stream names and order do not depend on the tenant mapping block
 # ---------------------------------------------------------------------------
 
-def test_handle_read_without_mapping_skips_mapped_streams_but_passes_through_the_rest(
-    tmp_path, caplog
-):
+@pytest.mark.parametrize("mapping", [None, READ_MAPPING], ids=["no_block", "with_block"])
+def test_handle_read_emits_every_stream_under_its_fixed_name(tmp_path, mapping):
     streams = {
         "companies": COMPANIES,
         "contacts": CONTACTS,
@@ -462,46 +462,15 @@ def test_handle_read_without_mapping_skips_mapped_streams_but_passes_through_the
         "associations_deals_companies": DEAL_COMPANY_EDGES,
     }
 
-    with caplog.at_level(logging.WARNING, logger="hubspot_handler"):
-        records, order = _run_read(tmp_path, streams, mapping=None)
+    records, order = _run_read(tmp_path, streams, mapping=mapping)
 
-    # Pass-through streams keep their connector names (nothing to invert) and are
-    # emitted in READ_STREAM_ORDER.
-    assert order == ["forms", "associations_deals_companies"]
-    assert set(records) == {"forms", "associations_deals_companies"}
+    assert order == ["accounts", "contacts", "deals", "forms", "associations_deals_companies"]
+    assert set(records) == set(order)
 
     edge = records["associations_deals_companies"][0]
     assert edge["lookupKey"] == "700:233854320339"
     assert edge["data"]["isPrimary"] is True
     assert records["forms"][0]["lookupKey"] == FORMS.iloc[0]["id"]
-
-    skipped = [
-        r.getMessage() for r in caplog.records if r.getMessage().startswith("Skipping mapped stream")
-    ]
-    assert skipped == [
-        "Skipping mapped stream companies: no mapping for flow",
-        "Skipping mapped stream contacts: no mapping for flow",
-        "Skipping mapped stream deals: no mapping for flow",
-    ]
-
-
-def test_handle_read_with_mapping_emits_every_stream_under_its_target_name(tmp_path, caplog):
-    """Control for the no-mapping case: the same input with a mapping emits the CRM
-    streams too, renamed to their target stream and in dependency order."""
-    streams = {
-        "companies": COMPANIES,
-        "contacts": CONTACTS,
-        "deals": DEALS,
-        "associations_deals_companies": DEAL_COMPANY_EDGES,
-    }
-
-    with caplog.at_level(logging.WARNING, logger="hubspot_handler"):
-        records, order = _run_read(
-            tmp_path, streams, mapping=READ_MAPPING, accounts_snapshot=ACCOUNTS_SNAPSHOT
-        )
-
-    assert order == ["accounts", "contacts", "deals", "deal_company_links"]
-    assert not any("Skipping mapped stream" in r.getMessage() for r in caplog.records)
 
 
 def test_handle_read_with_no_input_streams_writes_nothing(tmp_path):
