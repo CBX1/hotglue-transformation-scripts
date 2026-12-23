@@ -9,15 +9,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from salesforce_handler import SalesforceHandler  # noqa: E402
 
 
-def write(tmp_path, **streams):
+def write(tmp_path, snapshots=None, **streams):
     for name in ("sync-output", "snapshots", "etl-output"):
-        (tmp_path / name).mkdir()
+        (tmp_path / name).mkdir(parents=True)
     for name, rows in streams.items():
         pd.DataFrame(rows).to_parquet(tmp_path / "sync-output" / f"{name}-20260101T000000.parquet")
     handler = SalesforceHandler(
         connector_id="salesforce", flow_id="crm", reader=gs.Reader(str(tmp_path / "sync-output")),
         mapping_for_flow=None, stream_name_mapping=None, input_dir=str(tmp_path / "sync-output"),
-        snapshot_dir=str(tmp_path / "snapshots"), output_dir=str(tmp_path / "etl-output"),
+        snapshot_dir=str(snapshots or tmp_path / "snapshots"), output_dir=str(tmp_path / "etl-output"),
     )
     handler.handle_write()
     output = tmp_path / "etl-output" / "data.singer"
@@ -50,17 +50,45 @@ def test_unlinked_or_foreign_records_never_turn_into_creates(tmp_path):
 
 def test_linked_updates_respect_successful_snapshots(tmp_path, monkeypatch):
     row = dict(id="c", crmSystem="SALESFORCE", crmAssociationId="003000000000001", Title="Director")
-    monkeypatch.setattr(gs, "read_snapshots", lambda *_: pd.DataFrame([{"InputId": "c"}]))
+    monkeypatch.setattr(SalesforceHandler, "read_snapshot", lambda *_: pd.DataFrame([{"InputId": "c"}]))
     monkeypatch.setattr(gs, "drop_redundant", lambda frame, *a, **kw: frame.iloc[:0])
     assert write(tmp_path, contacts=[row]) == {}
 
 
 def test_linked_updates_resend_changed_content(tmp_path, monkeypatch):
     row = dict(id="c", crmSystem="SALESFORCE", crmAssociationId="003000000000001", Title="Director")
-    monkeypatch.setattr(gs, "read_snapshots", lambda *_: pd.DataFrame([{"InputId": "c"}]))
+    monkeypatch.setattr(SalesforceHandler, "read_snapshot", lambda *_: pd.DataFrame([{"InputId": "c"}]))
     assert write(tmp_path, contacts=[row])["Contact"]["Title"] == "Director"
 
 
 def test_blank_snapshot_ids_are_skipped(tmp_path):
     row = dict(id="  ", crmSystem="SALESFORCE", crmAssociationId="003000000000001", Title="Director")
     assert write(tmp_path, contacts=[row]) == {}
+
+
+def test_linked_edits_wait_for_their_own_successful_target_run(tmp_path, monkeypatch):
+    row = dict(id="c", crmSystem="SALESFORCE", crmAssociationId="003000000000001", Title="Director")
+    snapshots = tmp_path / "first" / "snapshots"
+
+    def run(job, title):
+        monkeypatch.setenv("JOB_ID", job)
+        return write(tmp_path / job, snapshots=snapshots, contacts=[dict(row, Title=title)])
+
+    def success(*jobs):
+        pd.DataFrame([{"InputId": "c", "RemoteId": row["crmAssociationId"], "JobIds": json.dumps(jobs) if jobs else None}]).to_csv(
+            snapshots / "Contact_crm.snapshot.csv", index=False
+        )
+
+    assert run("first", "Director")["Contact"]["Title"] == "Director"
+    success("first")
+    assert run("same", "Director") == {}
+    assert run("edit", "Manager")["Contact"]["Title"] == "Manager"
+    # No acknowledgement for the edit, even though the first write succeeded.
+    assert run("retry", "Manager")["Contact"]["Title"] == "Manager"
+    success("first", "retry-later")
+    assert run("again", "Manager")["Contact"]["Title"] == "Manager"
+    success("first", "again")
+    assert run("last", "Manager") == {}
+    assert run("next", "VP")["Contact"]["Title"] == "VP"
+    success()
+    assert run("missing", "VP")["Contact"]["Title"] == "VP"

@@ -227,9 +227,21 @@ Deals also **keep their archived rows** (unlike contacts/companies): `archived` 
 
 Deals get the same `_hg_list_memberships` → `crmListMembershipDetails` resolution as contacts/companies (`HubSpotHandler.LIST_MEMBERSHIP_STREAMS`) — `Deal` inherits `crmListMembershipDetails` from `BaseTargetEntity` on the backend, so leaving deals out would mean the field is always null there even when HubSpot reports list membership.
 
+## Read Policy (Salesforce)
+
+Each Salesforce Opportunity becomes one Deal. Two Opportunities on the same Account remain separate. Deals sync into Different only.
+
+| Salesforce field | How Different uses it |
+| --- | --- |
+| `Opportunity.Id` | Identifies the Deal across syncs. `IsDeleted` archives it. |
+| `Opportunity.AccountId` | Links the primary Account. Clearing it removes the link. Omitting the field leaves the link alone. |
+| `OpportunityContactRole.Id` | Identifies a Contact link. Role changes update the link and a deleted role removes it. |
+| `OwnerId` | Looks up the owner’s name and email from the saved User records. |
+| `Amount` | In a single currency org, the original amount is the company amount. When Salesforce supplies a currency code, use the rate for the close date or the current rate. Fail the job if neither rate is available. |
+
 ## Write Policy
 
-- **Salesforce with backend defaults** updates linked Accounts, Contacts and Leads using their Salesforce IDs. An accountless Contact remains a Contact. Unlinked records and records from other CRMs are skipped.
+- **Salesforce with backend defaults** updates linked Accounts, Contacts and Leads using their Salesforce IDs. An accountless Contact remains a Contact. Unlinked records and records from other CRMs are skipped. A linked edit stays eligible for retry until the target snapshot confirms the job that sent it.
 - **Salesforce with a tenant mapping**: `contacts` are written, split into `Contact` (account-linked) and `Lead` (accountless) by account linkage. `accounts` are written to the Salesforce `Account` object **when the flow has an `accounts/Account` mapping**. Contacts whose account has not yet synced to Salesforce are held back (not written as Leads) so they sync as `Contact`s once the account lands and the `Account` snapshot maps `CBX1-account-id → SF-Account-Id`. Other objects are not written.
 - **HubSpot**: `contacts` are always written. `accounts` (HubSpot companies object) are written **only when the tenant has a `TenantEgestionMapping` configured for `ACCOUNT → HUBSPOT`** — without one the tap sends no account records, and an empty `accounts` stream writes nothing. The tenant-config block plays no part. Other objects are not written.
 

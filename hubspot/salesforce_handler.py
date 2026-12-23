@@ -8,7 +8,9 @@ This module implements the Salesforce-specific logic for both read and write ope
 including the Contact/Lead split functionality and field mapping transformations.
 """
 
+import json
 import logging
+import os
 import re
 from datetime import date
 from decimal import Decimal
@@ -123,7 +125,29 @@ class SalesforceHandler(BaseETLHandler):
                     out.copy(), f"{kind}_{self.flow_id}.content", self.snapshot_dir,
                     pk=["externalId"], use_csv=True,
                 )
-                self.write_to_singer(drop_sent_records(stream, out, self.read_snapshot(kind), changed), kind)
+                sent = self.read_snapshot(kind)
+                job_id = os.environ.get("JOB_ID")
+                attempts = f"{kind}_{self.flow_id}.attempts"
+                if job_id and sent is not None:
+                    # The content hash advances before the target writes. An older success
+                    # for this ID cannot acknowledge the latest edit after a partial failure.
+                    previous = gs.read_snapshots(attempts, self.snapshot_dir)
+                    if previous is not None:
+                        jobs = previous.set_index("externalId")["jobId"].to_dict()
+                        # A target snapshot stores JobIds as a JSON array of strings.
+                        acknowledged = [
+                            row.InputId not in jobs
+                            or json.dumps(jobs[row.InputId]) in str(getattr(row, "JobIds", ""))
+                            for row in sent.itertuples()
+                        ]
+                        sent = sent.loc[acknowledged]
+                pending = drop_sent_records(stream, out, sent, changed)
+                if job_id and not pending.empty:
+                    gs.snapshot_records(
+                        pending[["externalId"]].assign(jobId=job_id), attempts, self.snapshot_dir,
+                        pk="externalId", use_csv=True,
+                    )
+                self.write_to_singer(pending, kind)
 
     def _handle_accounts_write(self) -> None:
         """
