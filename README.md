@@ -348,7 +348,23 @@ Deployment is automated via [`.github/workflows/deploy.yml`](.github/workflows/d
 
 ⚠️ **Merging to `main` deploys to dev immediately** (and `production` to prod). Doc-only changes (`README.md`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.gitignore`) are excluded via `paths-ignore` and do not trigger a deploy.
 
-**What a deploy does:** uploads `./hubspot` with `npx @hotglue/cli@1.1.0 etl deploy` for flow `AJ3x0LMYI` (hardcoded), once **per connector slot** — a `for TAP in hubspot salesforce` loop. The flow is bidirectional, so the ETL must land in *each* supported connector's slot; deploying only one previously left the other running stale code.
+The deploy job uploads `./hubspot` to each connector with `@hotglue/cli@1.1.0`. Each connector has its own copy of the ETL.
+
+| Flow | Connector | Purpose |
+|---|---|---|
+| `AJ3x0LMYI` | HubSpot and Salesforce | Bidirectional CRM sync |
+| `LKILIiNQo` | HubSpot | Read HubSpot lists and memberships |
+| `tqFPVWsex` | Salesforce | Read Campaigns and List Views |
+
+### Roll out Salesforce segments
+
+1. Promote the Salesforce segment flow from QA before enabling it in production. The deploy job skips this slot until promotion. Run the deploy job again after promotion.
+2. Connect the correct environment’s Salesforce app. Select only `Organization.Id` for the tap and link the CBX1 target and job completion webhook for the same workspace.
+3. Verify that every backend reader and the three segment validators accept `SALESFORCE`. Start an inventory read and import one Campaign and one List View before scheduling reads.
+
+The transform reads Campaigns and SOQL-compatible Lead, Contact and Account List Views with the connected user’s permissions. Campaigns use their Salesforce ID for people and `<campaign ID>:Account` for accounts when Accounts as Campaign Members is enabled. Each List View uses its own ID. The instance hostname identifies the Salesforce account for source links.
+
+The backend writes `cbx1_salesforce_segment_ids`, `cbx1_salesforce_full_resync_list_ids` and `cbx1_salesforce_confirmed_fingerprints` to tenant config. A run with `cbx1_requested_segment_ids` reads only the selected segments. Only a complete inventory can mark missing segments as deleted.
 
 > **Note:** `marketo` is **not** in the deploy loop even though `marketo_handler.py` exists — a Marketo slot would run whatever was last deployed manually. Add it to the loop before relying on Marketo in any environment.
 

@@ -93,22 +93,27 @@ jobs:
           # connector's slot, not just hubspot — otherwise read/write jobs for the other
           # connectors run whatever was last deployed (stale), which is how Salesforce writes
           # silently ran old code.
-          for TAP in hubspot salesforce; do
-            echo "::group::Deploy ETL --flow AJ3x0LMYI --tap $TAP"
+          deploy() {
+            echo "::group::Deploy ETL --flow $1 --tap $2"
             npx -y @hotglue/cli@1.1.0 etl deploy \
               --sourceFolder ./hubspot \
               --env "$HOTGLUE_ENV" \
-              --flow AJ3x0LMYI \
-              --tap "$TAP" \
+              --flow "$1" \
+              --tap "$2" \
               --apikey "$HOTGLUE_API_KEY"
             echo "::endgroup::"
-          done
+          }
+          deploy AJ3x0LMYI hubspot
+          deploy AJ3x0LMYI salesforce
+          deploy LKILIiNQo hubspot
 
-          echo "::group::Deploy ETL --flow LKILIiNQo --tap hubspot"
-          npx -y @hotglue/cli@1.1.0 etl deploy \
-            --sourceFolder ./hubspot \
-            --env "$HOTGLUE_ENV" \
-            --flow LKILIiNQo \
-            --tap hubspot \
-            --apikey "$HOTGLUE_API_KEY"
-          echo "::endgroup::"
+          # A production deploy can precede promotion of the new flow from QA.
+          if [[ "$HOTGLUE_ENV" == "prod.different.ai" ]]; then
+            flows=$(npx -y @hotglue/cli@1.1.0 flows list --env "$HOTGLUE_ENV" --apikey "$HOTGLUE_API_KEY" --json)
+            promoted=$(jq 'any(.[]; .id == "tqFPVWsex")' <<<"$flows")
+            if [[ "$promoted" == "false" ]]; then
+              echo "::notice::Salesforce Segment Sync is waiting for promotion to production"
+              exit 0
+            fi
+          fi
+          deploy tqFPVWsex salesforce

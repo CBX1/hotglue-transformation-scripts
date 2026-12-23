@@ -164,6 +164,13 @@ def _get_handler(connector_id: str, flow_id: str, reader: gs.Reader,
     list_sync_flows = {f.strip() for f in os.environ.get("LIST_SYNC_FLOW_IDS", "").split(",") if f.strip()}
     logger.info(f"List sync flows: {sorted(list_sync_flows)}; FLOW={flow_id}")
 
+    if connector_id_lower == "salesforce" and (flow_id == "tqFPVWsex" or flow_id in list_sync_flows):
+        from salesforce_segment_sync import SalesforceSegmentSyncHandler
+        return SalesforceSegmentSyncHandler(
+            connector_id=connector_id, flow_id=flow_id, reader=reader, mapping_for_flow=mapping_for_flow,
+            stream_name_mapping=stream_name_mapping, input_dir=INPUT_DIR, snapshot_dir=SNAPSHOT_DIR,
+            output_dir=OUTPUT_DIR, target_config=target_config,
+        )
     if connector_id_lower == "hubspot" and flow_id in list_sync_flows:
         from hubspot_list_sync_handler import HubSpotListSyncHandler
         return HubSpotListSyncHandler(

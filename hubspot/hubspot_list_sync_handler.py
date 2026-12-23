@@ -262,7 +262,7 @@ def read_source_config(root_dir: str) -> Dict:
     return {}
 
 
-def _read_tenant_config_key(root_dir: str, snapshot_dir: str, key: str) -> Optional[object]:
+def read_tenant_config_key(root_dir: str, snapshot_dir: str, key: str) -> Optional[object]:
     for candidate in (
         os.path.join(snapshot_dir, "tenant-config.json"),
         os.path.join(root_dir, "tenant-config.json"),
@@ -274,27 +274,27 @@ def _read_tenant_config_key(root_dir: str, snapshot_dir: str, key: str) -> Optio
 
 
 def read_full_resync_list_ids(root_dir: str, snapshot_dir: str) -> Set[str]:
-    return _string_id_set(_read_tenant_config_key(root_dir, snapshot_dir, FULL_RESYNC_LIST_IDS_KEY))
+    return _string_id_set(read_tenant_config_key(root_dir, snapshot_dir, FULL_RESYNC_LIST_IDS_KEY))
 
 
 def read_confirmed_fingerprints(root_dir: str, snapshot_dir: str) -> Dict[str, str]:
-    confirmed = _read_tenant_config_key(root_dir, snapshot_dir, CONFIRMED_FINGERPRINTS_KEY)
+    confirmed = read_tenant_config_key(root_dir, snapshot_dir, CONFIRMED_FINGERPRINTS_KEY)
     if not isinstance(confirmed, dict):
         return {}
     return {str(list_id): str(fingerprint) for list_id, fingerprint in confirmed.items() if fingerprint}
 
 
 def read_max_members_per_list(root_dir: str, snapshot_dir: str) -> int:
-    value = _as_optional_int(_read_tenant_config_key(root_dir, snapshot_dir, MAX_MEMBERS_PER_LIST_KEY))
+    value = _as_optional_int(read_tenant_config_key(root_dir, snapshot_dir, MAX_MEMBERS_PER_LIST_KEY))
     return value if value is not None and value > 0 else DEFAULT_MAX_MEMBERS_PER_LIST
 
 
-def _wrap(data: Dict, lookup_key: str) -> Dict:
+def _wrap(data: Dict, lookup_key: str, source: str) -> Dict:
     """The target drops records with a null lookupKey, so every record must carry one."""
     return {
         "data": data,
         "sourceRecordId": lookup_key,
-        "source": "HUBSPOT",
+        "source": source,
         "lookupKey": lookup_key,
     }
 
@@ -343,7 +343,13 @@ def build_list_inventory_records(
             entry["isOverMemberLimit"] = True
         entries.append(entry)
 
+    return inventory_batches(entries, source_account_id, unscoped, job_id, "HUBSPOT") if entries else []
+
+
+def inventory_batches(entries, source_account_id, unscoped, job_id, source):
     batches = [entries[i:i + LIST_BATCH_SIZE] for i in range(0, len(entries), LIST_BATCH_SIZE)]
+    if not batches and unscoped:
+        batches = [[]]
     total_batches = len(batches)
     account_id = str(source_account_id) if source_account_id is not None else None
 
@@ -358,7 +364,7 @@ def build_list_inventory_records(
         }
         if unscoped and index == total_batches:
             payload["allListIds"] = [entry["sourceSegmentId"] for entry in entries]
-        records.append(_wrap(payload, f"{account_id or 'hubspot'}:lists:{index}"))
+        records.append(_wrap(payload, f"{account_id or source.lower()}:lists:{index}", source))
     return records
 
 
@@ -424,6 +430,7 @@ def build_full_delivery_records(
     member_ids: Iterable[str],
     job_id: Optional[str],
     possibly_held_ids: Iterable[str] = (),
+    source: str = "HUBSPOT",
 ) -> List[Dict]:
     """
     Used when there is no snapshot, or when the backend asked for the whole set. The backend
@@ -447,10 +454,10 @@ def build_full_delivery_records(
 
     records = []
     for index, member_slice in enumerate(member_slices, start=1):
-        records.append(_full_batch(list_id, job_id, index, total_batches, fingerprint, "memberIds", member_slice))
+        records.append(_full_batch(list_id, job_id, index, total_batches, fingerprint, "memberIds", member_slice, source))
     for offset, removal_slice in enumerate(removal_slices, start=len(member_slices) + 1):
         records.append(
-            _full_batch(list_id, job_id, offset, total_batches, fingerprint, "removedMemberIds", removal_slice)
+            _full_batch(list_id, job_id, offset, total_batches, fingerprint, "removedMemberIds", removal_slice, source)
         )
     return records
 
@@ -463,6 +470,7 @@ def _full_batch(
     fingerprint: str,
     ids_field: str,
     ids: List[str],
+    source: str,
 ) -> Dict:
     return _wrap(
         {
@@ -473,6 +481,7 @@ def _full_batch(
             ids_field: ids,
         },
         str(list_id),
+        source,
     )
 
 
@@ -481,6 +490,7 @@ def build_change_records(
     previous_member_ids: Iterable[str],
     current_member_ids: Iterable[str],
     job_id: Optional[str],
+    source: str = "HUBSPOT",
 ) -> List[Dict]:
     """
     Each slice states the fingerprint it applies to and the one that results, so the backend
@@ -507,6 +517,7 @@ def build_change_records(
                     "removedMemberIds": removed_slice,
                 },
                 str(list_id),
+                source,
             )
         )
 
@@ -519,6 +530,7 @@ def build_membership_records(
     snapshot: Optional[Dict],
     is_full_resync_forced: bool,
     job_id: Optional[str],
+    source: str = "HUBSPOT",
 ) -> Tuple[List[Dict], str, Set[str]]:
     """
     A paused list's snapshot follows the fetch, not what the backend holds. The backend still
@@ -536,10 +548,10 @@ def build_membership_records(
         or is_full_resync_forced
         or (snapshot["is_membership_paused"] and not is_confirmed_set_held)
     ):
-        records = build_full_delivery_records(list_id, current, job_id, members_possibly_held(snapshot))
+        records = build_full_delivery_records(list_id, current, job_id, members_possibly_held(snapshot), source)
         return records, MEMBERSHIP_FULL_BATCH_STREAM, current
     held = snapshot["confirmed_members"] if snapshot["is_membership_paused"] else snapshot["members"]
-    return build_change_records(list_id, held, current, job_id), MEMBERSHIP_CHANGES_STREAM, current - held
+    return build_change_records(list_id, held, current, job_id, source), MEMBERSHIP_CHANGES_STREAM, current - held
 
 
 def _slice_changes(added: List[str], removed: List[str]):
@@ -557,17 +569,38 @@ def _slice_changes(added: List[str], removed: List[str]):
         yield added_slice, removed_slice
 
 
-
-class HubSpotListSyncHandler(BaseETLHandler):
+class SegmentSyncHandler(BaseETLHandler):
     def __init__(self, *args, target_config: Optional[Dict] = None, **kwargs):
         super().__init__(*args, **kwargs)
         self.target_config = target_config or {}
-        self.connector_id = "hubspot"
         self._segment_streams_started: Set[str] = set()
 
     def handle_write(self) -> None:
-        raise NotImplementedError("The HubSpot list sync flow is read-only")
+        raise NotImplementedError("Segment sync is read-only")
 
+    def _save_membership_snapshot(self, list_id, fetched_ids, snapshot, sent_as_present, signals=None):
+        write_list_snapshot(
+            self.snapshot_dir,
+            self.flow_id,
+            list_id,
+            fetched_ids,
+            signals,
+            confirmed_members=None if snapshot is None else snapshot["confirmed_members"],
+            sent_since_confirmed=(set() if snapshot is None else snapshot["sent_since_confirmed"]) | sent_as_present,
+        )
+
+    def _write_segment_records(self, records: List[Dict], stream: str) -> None:
+        """Each stream's SCHEMA must be written exactly once, across all callers in a run."""
+        if not records:
+            return
+        first_chunk = stream not in self._segment_streams_started
+        prepared = prepare_for_singer(pd.DataFrame(records))
+        append_singer_records(prepared, stream, self.output_dir, first_chunk)
+        self._segment_streams_started.add(stream)
+        logger.info("Wrote %d record(s) to stream: %s", len(prepared), stream)
+
+
+class HubSpotListSyncHandler(SegmentSyncHandler):
     def handle_read(self) -> None:
         data_streams = self.list_available_streams()
         if not data_streams:
@@ -632,16 +665,7 @@ class HubSpotListSyncHandler(BaseETLHandler):
                 list_id, fetched_ids, snapshot, list_id in full_resync_ids, job_id
             )
             membership_writes.append((records, stream))
-            write_list_snapshot(
-                self.snapshot_dir,
-                self.flow_id,
-                list_id,
-                fetched_ids,
-                current_signals.get(list_id),
-                confirmed_members=None if snapshot is None else snapshot["confirmed_members"],
-                sent_since_confirmed=(set() if snapshot is None else snapshot["sent_since_confirmed"])
-                | sent_as_present,
-            )
+            self._save_membership_snapshot(list_id, fetched_ids, snapshot, sent_as_present, current_signals.get(list_id))
             snapshot_fingerprints[list_id] = member_set_fingerprint(fetched_ids)
 
         for list_id in sorted(set(current_signals) - set(fetched_memberships)):
@@ -783,13 +807,3 @@ class HubSpotListSyncHandler(BaseETLHandler):
             if value is not None:
                 member_ids.append(normalise_member_id(value))
         return member_ids
-
-    def _write_segment_records(self, records: List[Dict], stream: str) -> None:
-        """Each stream's SCHEMA must be written exactly once, across all callers in a run."""
-        if not records:
-            return
-        first_chunk = stream not in self._segment_streams_started
-        prepared = prepare_for_singer(pd.DataFrame(records))
-        append_singer_records(prepared, stream, self.output_dir, first_chunk)
-        self._segment_streams_started.add(stream)
-        logger.info("Wrote %d record(s) to stream: %s", len(prepared), stream)
