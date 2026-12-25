@@ -28,6 +28,7 @@ class Org:
         self.members = [{"LeadId": "lead"}, {"ContactId": "person"}, {"AccountId": "company"}]
         self.views = VIEWS.copy()
         self.fields = ["AccountId", "ContactId", "LeadId"]
+        self.calls = 0
         self.queries = []
         self.converted = []
         self.pages = {}
@@ -41,7 +42,7 @@ class Org:
             return {"query": f"SELECT Name, Email FROM {kind} WHERE Name != null ORDER BY Name"}
         if path in self.pages:
             return self.pages[path]
-        assert path == "query"
+        assert path in {"query", "queryAll"}
         self.queries.append(query)
         if " FROM CampaignMember" in query:
             if "GROUP BY" in query:
@@ -76,7 +77,18 @@ def org(tmp_path, monkeypatch):
         "instance_url": "https://" + HOST, "access_token": "fresh", "connection_org_id": "organization"
     }))
     org = Org()
-    monkeypatch.setattr(sf.Salesforce, "get", lambda self, path, query=None: org.get(path, query))
+
+    def get(session, url, params, **kwargs):
+        org.calls += 1
+        data = org.get(url.removeprefix("https://" + HOST + sf.API), params and params["q"])
+        if isinstance(data, requests.Response):
+            return data
+        response = requests.Response()
+        response.status_code = 200
+        response._content = json.dumps(data).encode()
+        return response
+
+    monkeypatch.setattr(requests.Session, "get", get)
     return org
 
 
@@ -174,10 +186,11 @@ def test_partial_query_does_not_publish_a_deletion_or_snapshot(org, tmp_path):
     assert not (tmp_path / "output" / "data.singer").exists()
 
 
-def test_late_conversion_read_failure_keeps_previous_snapshots_for_retry(org, tmp_path, monkeypatch):
+def test_conversion_failure_preserves_only_the_affected_snapshot_for_retry(org, tmp_path, monkeypatch):
     scope = {"cbx1_salesforce_segment_ids": [CAMPAIGN, ACCOUNTS]}
     run(tmp_path, **scope)
-    before = {p: p.read_bytes() for p in (tmp_path / "snapshots").iterdir()}
+    snapshot = Path(sync.member_snapshot_path(str(tmp_path / "snapshots"), "LKILIiNQo", "salesforce_" + CAMPAIGN))
+    before = snapshot.read_bytes()
     org.members = [{"ContactId": "person"}, {"AccountId": "other"}]
     original = org.get
 
@@ -187,12 +200,13 @@ def test_late_conversion_read_failure_keeps_previous_snapshots_for_retry(org, tm
         return original(path, query)
 
     monkeypatch.setattr(org, "get", unavailable)
-    with pytest.raises(RuntimeError, match="read failed"):
-        run(tmp_path, **scope)
-    assert all(p.read_bytes() == data for p, data in before.items())
+    inventory, rows = run(tmp_path, **scope)
+    assert CAMPAIGN in inventory["allListIds"]
+    assert {key: data["removedMemberIds"] for _, key, data in rows} == {ACCOUNTS: ["company"]}
+    assert snapshot.read_bytes() == before
     monkeypatch.setattr(org, "get", original)
     _, rows = run(tmp_path, **scope)
-    assert {key: data["removedMemberIds"] for _, key, data in rows} == {CAMPAIGN: ["lead"], ACCOUNTS: ["company"]}
+    assert {key: data["removedMemberIds"] for _, key, data in rows} == {CAMPAIGN: ["lead"]}
 
 
 def test_salesforce_query_follows_the_cursor_past_the_list_view_page_limit(org):
@@ -243,7 +257,7 @@ def test_salesforce_rejects_untrusted_instance_and_hides_filter_values_on_auth_f
 def test_conversion_into_a_contact_already_in_the_campaign(org, tmp_path, options, member_key, fingerprint_key):
     run(tmp_path, [CAMPAIGN])
     org.members = [{"ContactId": "person"}]
-    org.converted = [{"ConvertedContactId": "person"}]
+    org.converted = [{"Id": "lead", "ConvertedContactId": "person"}]
     _, records = run(tmp_path, [CAMPAIGN], **options)
     removal = next(row for _, _, row in records if row.get("removedMemberIds"))
     assert removal[member_key] == ["person"] and removal["removedMemberIds"] == ["lead"]
@@ -277,6 +291,8 @@ def test_network_failure_does_not_log_salesforce_view_filters(monkeypatch):
     with pytest.raises(RuntimeError, match="Salesforce segment read failed") as ex:
         api.query("private")
     assert "private" not in str(ex.value)
+    assert "Timeout" in str(ex.value)
+
 
 def test_inventory_counts_one_converted_person_and_does_not_page_unselected_views(org, tmp_path):
     org.campaigns[0].update(NumberOfLeads=None, NumberOfContacts=2)
@@ -289,7 +305,7 @@ def test_inventory_counts_one_converted_person_and_does_not_page_unselected_view
     assert not any(q.startswith(("SELECT Id FROM Lead ", "SELECT Id FROM Account ")) for q in org.queries)
 
 
-def test_inaccessible_unselected_view_keeps_imports_running_without_sweeping(org, tmp_path, monkeypatch):
+def test_inaccessible_view_still_counts_as_present_during_deletion_checks(org, tmp_path, monkeypatch):
     get = org.get
 
     def unavailable(path, query):
@@ -299,7 +315,7 @@ def test_inaccessible_unselected_view_keeps_imports_running_without_sweeping(org
 
     monkeypatch.setattr(org, "get", unavailable)
     inventory, rows = run(tmp_path, cbx1_salesforce_segment_ids=[CAMPAIGN])
-    assert "allListIds" not in inventory
+    assert set(inventory["allListIds"]) == {CAMPAIGN, ACCOUNTS, *VIEWS}
     assert {r["sourceSegmentId"] for r in inventory["lists"]} == {CAMPAIGN, ACCOUNTS, "contacts", "accounts"}
     assert [k for _, k, _ in rows] == [CAMPAIGN]
     with pytest.raises(RuntimeError, match="source unavailable"):
@@ -337,3 +353,166 @@ def test_count_query_preserves_order_by_inside_a_filter_literal(org, tmp_path, m
     monkeypatch.setattr(org, "get", quoted)
     inventory, _ = run(tmp_path)
     assert "leads" in inventory["allListIds"]
+
+
+@pytest.mark.parametrize("broken", ["leads", CAMPAIGN, ACCOUNTS])
+def test_scheduled_read_skips_only_unreadable_membership_and_retains_inventory_id(
+    org, tmp_path, monkeypatch, caplog, broken
+):
+    scope = {CAMPAIGN, ACCOUNTS, "leads", "contacts"}
+    get = org.get
+
+    def unavailable(path, query):
+        if query and ((broken == "leads" and "Id FROM Lead WHERE" in query)
+                      or (broken == CAMPAIGN and query.startswith("SELECT ContactId, LeadId"))
+                      or (broken == ACCOUNTS and query.startswith("SELECT AccountId"))):
+            raise RuntimeError("sensitive filter")
+        return get(path, query)
+
+    monkeypatch.setattr(org, "get", unavailable)
+    inventory, rows = run(tmp_path, cbx1_salesforce_segment_ids=sorted(scope))
+    assert {key for _, key, _ in rows} == scope - {broken}
+    assert set(inventory["allListIds"]) == {CAMPAIGN, ACCOUNTS, *VIEWS}
+    assert broken not in {r["sourceSegmentId"] for r in inventory["lists"]}
+    assert sync.read_list_snapshot(str(tmp_path / "snapshots"), "LKILIiNQo", "salesforce_" + broken) is None
+    assert broken in caplog.text and "sensitive filter" not in caplog.text
+    with pytest.raises(RuntimeError):
+        run(tmp_path, [broken])
+
+
+def test_campaign_access_is_optional_for_views_but_missing_inventory_never_sweeps(org, tmp_path, monkeypatch):
+    get = org.get
+
+    def unavailable(path, query):
+        if query and " FROM Campaign" in query:
+            raise RuntimeError("denied")
+        return get(path, query)
+
+    monkeypatch.setattr(org, "get", unavailable)
+    inventory, rows = run(tmp_path, cbx1_salesforce_segment_ids=["contacts", CAMPAIGN])
+    assert {row["sourceSegmentId"] for row in inventory["lists"]} == set(VIEWS)
+    assert "allListIds" not in inventory
+    assert [key for _, key, _ in rows] == ["contacts"]
+    _, scoped = run(tmp_path, ["leads"])
+    assert [key for _, key, _ in scoped] == ["leads"]
+    with pytest.raises(RuntimeError):
+        run(tmp_path, [CAMPAIGN])
+
+
+def test_unselected_view_counts_refresh_daily_but_members_and_new_views_are_always_fresh(org, tmp_path, monkeypatch):
+    import time
+
+    monkeypatch.setattr(time, "time", lambda: 1700000000)
+    get = org.get
+    describes = []
+
+    def count_calls(path, query):
+        if "listviews/" in path:
+            describes.append(path.split("/")[3])
+        return get(path, query)
+
+    monkeypatch.setattr(org, "get", count_calls)
+    scope = {"cbx1_salesforce_segment_ids": ["contacts"]}
+    first, _ = run(tmp_path, **scope)
+    assert len(describes) == 3
+    describes.clear()
+    org.queries.clear()
+    org.views["new"] = "Lead"
+    second, _ = run(tmp_path, **scope)
+    assert sorted(describes) == ["contacts", "new"]
+    assert sum(q.startswith("SELECT COUNT()") for q in org.queries) == 1
+    assert "SELECT Id FROM Contact WHERE Name != null ORDER BY Name" in org.queries
+    for inv in (first, second):
+        assert next(v["sourceMemberCount"] for v in inv["lists"] if v["sourceSegmentId"] == "leads") == 2450
+    describes.clear()
+    monkeypatch.setattr(time, "time", lambda: 1700086401)
+    run(tmp_path, **scope)
+    assert set(describes) == set(org.views)
+    describes.clear()
+    _, rows = run(tmp_path, ["leads"])
+    assert describes == ["leads"] and rows[0][1] == "leads"
+
+
+def test_log_only_includes_salesforce_error_code_and_id(org, tmp_path, monkeypatch, caplog):
+    response = requests.Response()
+    response.status_code = 400
+    response._content = b'[{"errorCode":"INVALID_FIELD","message":"private customer data"}]'
+    get = org.get
+
+    def unavailable(path, query):
+        if "listviews/leads/" in path:
+            return response
+        return get(path, query)
+
+    monkeypatch.setattr(org, "get", unavailable)
+    run(tmp_path, cbx1_salesforce_segment_ids=["leads"])
+    assert "leads" in caplog.text and "INVALID_FIELD" in caplog.text
+    assert "private customer data" not in caplog.text
+
+
+def test_one_imported_view_among_a_thousand_uses_only_six_calls_on_repeat(org, tmp_path):
+    org.views = {f"view{i}": "Lead" for i in range(1000)}
+    for expected in (2004, 6):
+        org.calls = 0
+        _, records = run(tmp_path, cbx1_salesforce_segment_ids=["view999"])
+        assert org.calls == expected
+        final = next(data for _, _, data in records if "allListIds" in data)
+        assert set(final["allListIds"]) == {CAMPAIGN, ACCOUNTS, *org.views}
+
+
+def test_unreadable_or_unwritable_count_cache_does_not_block_sync(org, tmp_path):
+    cache = tmp_path / "snapshots" / "salesforce_view_counts_LKILIiNQo.json"
+    cache.parent.mkdir()
+    cache.write_text(json.dumps({"day": int(sf.time.time() // 86400), "counts": {"leads": "invalid"}}))
+    inventory, _ = run(tmp_path)
+    assert next(v for v in inventory["lists"] if v["sourceSegmentId"] == "leads")["sourceMemberCount"] == 2450
+    cache.unlink()
+    cache.mkdir()
+    _, records = run(tmp_path, cbx1_salesforce_segment_ids=[CAMPAIGN])
+    assert [key for _, key, _ in records] == [CAMPAIGN]
+
+
+@pytest.mark.parametrize(("full", "field"), [(True, "memberIds"), (False, "addedMemberIds")])
+def test_invisible_lead_cannot_remove_a_contact_in_another_batch(org, tmp_path, full, field):
+    scope = {"cbx1_salesforce_segment_ids": [CAMPAIGN]}
+    org.members.append({"ContactId": "departed"})
+    run(tmp_path, **scope)
+    org.members = [{"ContactId": "person"}]
+    org.converted = []
+    _, records = run(tmp_path, cbx1_salesforce_full_resync_list_ids=[CAMPAIGN] if full else [], **scope)
+    removed = next(row for _, _, row in records if row.get("removedMemberIds"))
+    assert set(removed["removedMemberIds"]) == {"lead", "departed"}
+    assert removed[field] == ["person"]
+
+
+def test_missing_lead_with_too_many_possible_contacts_preserves_snapshot_until_retry(org, tmp_path):
+    scope = {"cbx1_salesforce_segment_ids": [CAMPAIGN, "contacts"]}
+    run(tmp_path, **scope)
+    org.members = [{"ContactId": f"person{i}"} for i in range(sync.MEMBER_BATCH_SIZE + 1)]
+    inventory, records = run(tmp_path, **scope)
+    assert CAMPAIGN in inventory["allListIds"]
+    assert not any(key == CAMPAIGN for _, key, _ in records)
+    old = sync.read_list_snapshot(str(tmp_path / "snapshots"), "LKILIiNQo", "salesforce_" + CAMPAIGN)
+    assert old["members"] == {"lead", "person"}
+    org.converted = [{"Id": "lead", "ConvertedContactId": "person0"}]
+    _, retry = run(tmp_path, **scope)
+    removal = next(row for _, _, row in retry if "lead" in row["removedMemberIds"])
+    assert "person0" in removal["addedMemberIds"]
+    assert not run(tmp_path, **scope)[1]
+
+
+def test_contact_removal_needs_no_lead_lookup(org, tmp_path):
+    org.members = [{"ContactId": "person"}, {"ContactId": "departed"}]
+    run(tmp_path, [CAMPAIGN])
+    org.members.pop()
+    _, rows = run(tmp_path, [CAMPAIGN])
+    assert rows[0][2]["removedMemberIds"] == ["departed"]
+    assert not any("ConvertedContactId" in query for query in org.queries)
+
+
+def test_an_unconverted_lead_can_leave_without_repeating_unrelated_contacts(org, tmp_path):
+    run(tmp_path, [CAMPAIGN])
+    org.members = [{"ContactId": "person"}]
+    org.converted = [{"Id": "lead", "ConvertedContactId": None}]
+    _, rows = run(tmp_path, [CAMPAIGN])
+    assert rows[0][2]["removedMemberIds"] == ["lead"] and rows[0][2]["addedMemberIds"] == []

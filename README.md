@@ -366,6 +366,8 @@ The transform reads Campaigns and SOQL-compatible Lead, Contact and Account List
 
 Salesforce snapshots use a `salesforce_` prefix so a matching HubSpot ID keeps its own history. The backend writes `cbx1_salesforce_segment_ids`, `cbx1_salesforce_full_resync_list_ids` and `cbx1_salesforce_confirmed_fingerprints` to tenant config. A run with `cbx1_requested_segment_ids` reads only the selected segments. Only a complete inventory can mark missing segments as deleted.
 
+Scheduled runs always read imported views. For other views the script reuses the last count from the same UTC day. A failed read keeps the segment in the inventory and preserves its last successful membership. If the connection cannot read Campaigns, List Views still sync and the run skips deletion checks. A failed manual refresh reports the error to the caller.
+
 > **Note:** `marketo` is **not** in the deploy loop even though `marketo_handler.py` exists — a Marketo slot would run whatever was last deployed manually. Add it to the loop before relying on Marketo in any environment.
 
 **Mechanics:** runs on the self-hosted `cbx1-gcp-runner-small` runner, authenticates with the `HOTGLUE_API_KEY` repository secret (verified present before deploying), and deploys are serialized per target env via a concurrency group so concurrent prod deploys can't interleave. Manual deploys: Actions → "Deploy ETL to HotGlue" → Run workflow.

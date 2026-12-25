@@ -4,12 +4,14 @@ import json
 import logging
 import os
 import re
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
 import requests
 
 from hubspot_list_sync_handler import (
+    MEMBER_BATCH_SIZE,
     MEMBERSHIP_FULL_BATCH_STREAM,
     SEGMENTS_STREAM,
     SegmentSyncHandler,
@@ -17,6 +19,7 @@ from hubspot_list_sync_handler import (
     build_membership_records,
     inventory_batches,
     member_set_fingerprint,
+    members_possibly_held,
     read_list_snapshot,
     read_max_members_per_list,
     read_source_config,
@@ -37,6 +40,26 @@ def _id(value):
     return value
 
 
+class SalesforceReadError(RuntimeError):
+    def __init__(self, response):
+        # Never include the URL, filter values, or Salesforce's free-text messages in job logs.
+        if isinstance(response, requests.RequestException):
+            super().__init__(f"Salesforce segment read failed ({type(response).__name__})")
+            return
+        try:
+            data = response.json()
+        except ValueError:
+            data = None
+        error = data[0] if isinstance(data, list) and data else data
+        code = error.get("errorCode") if isinstance(error, dict) else None
+        suffix = f" {code}" if isinstance(code, str) and re.fullmatch(r"[A-Z][A-Z0-9_]{0,79}", code) else ""
+        super().__init__(f"Salesforce segment read failed (HTTP {response.status_code}){suffix}")
+
+
+def _reason(error):
+    return str(error) if isinstance(error, SalesforceReadError) else type(error).__name__
+
+
 class Salesforce:
     def __init__(self, config):
         self.origin = config["instance_url"].rstrip("/")
@@ -50,15 +73,14 @@ class Salesforce:
             response = self.session.get(
                 self.origin + API + path, params={"q": query} if query else None, timeout=45, allow_redirects=False
             )
-        except requests.RequestException:
-            raise RuntimeError("Salesforce segment read failed") from None
+        except requests.RequestException as error:
+            raise SalesforceReadError(error) from None
         if response.status_code != 200:
-            # Neither the URL (view filters) nor the response (customer data) belongs in job logs.
-            raise RuntimeError(f"Salesforce segment read failed (HTTP {response.status_code})")
+            raise SalesforceReadError(response)
         return response.json()
 
-    def query(self, statement, limit=None):
-        page = self.get("query", statement)
+    def query(self, statement, limit=None, *, include_deleted=False):
+        page = self.get("queryAll" if include_deleted else "query", statement)
         size = page["totalSize"]
         if limit is not None and size > limit:
             return size, []
@@ -90,28 +112,15 @@ class Salesforce:
         size, rows = self.query(f"SELECT Id FROM {obj}" + filters, limit)
         return size, {_id(row["Id"]) for row in rows}
 
-    def list_views(self, requested, scope, limit):
+    def list_views(self, requested):
         _, views = self.query(
             "SELECT Id, Name, SobjectType FROM ListView "
             "WHERE IsSoqlCompatible = true AND SobjectType IN ('Lead', 'Contact', 'Account')"
         )
-        entries = []
-        complete = True
-        for view in views:
-            view_id = _id(view["Id"])
-            obj = view["SobjectType"]
-            if obj not in OBJECTS or (requested is not None and view_id not in requested):
-                continue
-            try:
-                size, members = self.view_members(obj, view_id, view_id in scope, limit)
-            except (RuntimeError, ValueError, KeyError):
-                if view_id in scope:
-                    raise
-                logger.warning("Could not read List View %s. Omitting the deletion sweep.", view_id)
-                complete = False
-                continue
-            entries.append((_entry(view_id, view["Name"], obj, "ListView", size), members))
-        return entries, complete
+        return [
+            _entry(_id(view["Id"]), view["Name"], view["SobjectType"], "ListView", None)
+            for view in views if view["SobjectType"] in OBJECTS and (requested is None or view["Id"] in requested)
+        ]
 
     def campaign_counts(self, campaigns, accounts_enabled):
         # Count CampaignMember rows once even if the Lead was converted. Aggregate queries cannot
@@ -137,14 +146,16 @@ class Salesforce:
                 f"SELECT AccountId FROM CampaignMember WHERE CampaignId = '{campaign_id}' AND AccountId != null",
                 limit,
             )
-            return count, {_id(row["AccountId"]) for row in rows}
+            return count, {_id(row["AccountId"]) for row in rows}, None
         count, rows = self.query(
             "SELECT ContactId, LeadId FROM CampaignMember "
             f"WHERE CampaignId = '{campaign_id}' AND (LeadId != null OR ContactId != null)", limit
         )
-        return count, {_id(row.get("ContactId") or row["LeadId"]) for row in rows}
+        contacts = {_id(row["ContactId"]) for row in rows if row.get("ContactId")}
+        leads = {_id(row["LeadId"]) for row in rows if not row.get("ContactId")}
+        return count, contacts | leads, leads
 
-    def campaigns(self, requested, scope, limit):
+    def campaigns(self, requested):
         _, campaigns = self.query("SELECT Id, Name FROM Campaign")
         if not campaigns:
             return
@@ -159,25 +170,53 @@ class Salesforce:
             for source_id, name, obj in audiences:
                 if requested is not None and source_id not in requested:
                     continue
-                count, members = counts.get(source_id, 0), set()
-                if source_id in scope:
-                    count, members = self.campaign_members(campaign_id, obj, limit)
-                yield _entry(source_id, name, obj, "Campaign", count), members
+                yield _entry(source_id, name, obj, "Campaign", counts.get(source_id, 0))
 
-    def keep_converted_contacts(self, records, stream, members):
+    def inventory(self, requested):
+        views = self.list_views(requested)
+        if requested is not None and set(requested).issubset(v["sourceSegmentId"] for v in views):
+            return views, False
+        try:
+            return list(self.campaigns(requested)) + views, requested is None
+        except (RuntimeError, ValueError, KeyError) as error:
+            if requested is not None:
+                raise
+            logger.warning("Could not read Campaign inventory (%s). Skipping deletion checks.", _reason(error))
+            return views, False
+
+    def members(self, entry, selected, limit, counts):
+        segment_id = entry["sourceSegmentId"]
+        obj = entry["objectTypeId"]
+        if entry["sourceListType"] == "Campaign":
+            if selected:
+                return self.campaign_members(segment_id.removesuffix(":Account"), obj, limit)
+            return entry["sourceMemberCount"], set(), None
+        if not selected and segment_id in counts:
+            return counts[segment_id], set(), None
+        count, members = self.view_members(obj, segment_id, selected, limit)
+        return count, members, None
+
+    def keep_converted_contacts(self, records, stream, contacts, previous_leads):
         # A conversion can span batches, or the Contact can already belong to this Campaign. Reassert
         # it with the Lead removal so the backend can drop a pending Lead without removing their person.
         field = "memberIds" if stream == MEMBERSHIP_FULL_BATCH_STREAM else "addedMemberIds"
         for record in records:
             data = record["data"]
-            removed = data.get("removedMemberIds")
-            if not removed or not members:
+            removed = previous_leads.intersection(data.get("removedMemberIds", []))
+            if not removed or not contacts:
                 continue
-            ids = ", ".join(f"'{_id(value)}'" for value in removed)
+            ids = ", ".join(f"'{_id(value)}'" for value in sorted(removed))
             _, leads = self.query(
-                f"SELECT ConvertedContactId FROM Lead WHERE IsConverted = true AND Id IN ({ids})"
+                f"SELECT Id, ConvertedContactId FROM Lead WHERE Id IN ({ids})", include_deleted=True
             )
-            retained = {row["ConvertedContactId"] for row in leads} & members
+            retained = {row["ConvertedContactId"] for row in leads} & contacts
+            # A converted Lead may no longer be visible. Keep the removal bounded, or retry this
+            # Campaign without confirming a fingerprint that would drop a retained Contact.
+            if removed.difference(row["Id"] for row in leads):
+                if len(contacts) > MEMBER_BATCH_SIZE:
+                    logger.warning("Missing Lead conversion results for Campaign %s", record["lookupKey"])
+                    raise ValueError("Incomplete Salesforce Lead conversion lookup")
+                retained = contacts
             if retained:
                 data[field] = sorted(set(data.get(field, [])) | retained)
 
@@ -185,6 +224,16 @@ class Salesforce:
 def _entry(source_id, name, obj, kind, count):
     return {"sourceSegmentId": source_id, "name": name, "objectTypeId": obj,
             "sourceListType": kind, "sourceMemberCount": count}
+
+
+def _read_view_counts(path, day):
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if isinstance(data, dict) and data.get("day") == day and isinstance(data.get("counts"), dict):
+        return {k: v for k, v in data["counts"].items() if type(v) is int and v >= 0}
+    return {}
 
 
 class SalesforceSegmentSyncHandler(SegmentSyncHandler):
@@ -204,40 +253,71 @@ class SalesforceSegmentSyncHandler(SegmentSyncHandler):
         full = set(tenant("full_resync_list_ids") or [])
         confirmed = tenant("confirmed_fingerprints") or {}
         limit = read_max_members_per_list(root, self.snapshot_dir)
-        views, complete = api.list_views(requested, scope, limit)
-        sources = [*api.campaigns(requested, scope, limit), *views]
-        writes = []
-        snapshots = []
-        for entry, members in sources:
+        inventory, complete = api.inventory(requested)
+
+        # Unselected views cost two API calls each. Their counts can wait until tomorrow, but an import
+        # must always use fresh membership, including for the over-limit check.
+        cache_path = Path(self.snapshot_dir) / f"salesforce_view_counts_{self.flow_id}.json"
+        day = int(time.time() // 86400)
+        counts = _read_view_counts(cache_path, day) if requested is None else {}
+        entries, skipped, deliveries = [], [], []
+        fresh_counts = {}
+        for entry in inventory:
             segment_id = entry["sourceSegmentId"]
-            if entry["sourceMemberCount"] > limit:
-                entry["isOverMemberLimit"] = True
-                continue
-            if segment_id not in scope:
-                continue
-            # HubSpot already uses raw list IDs in this flow's shared snapshot directory.
-            snapshot_id = "salesforce_" + segment_id
-            snapshot = read_list_snapshot(self.snapshot_dir, self.flow_id, snapshot_id)
-            if snapshot:
-                apply_confirmation(snapshot, confirmed.get(segment_id))
-            records, stream, sent = build_membership_records(
-                segment_id, members, snapshot, segment_id in full, job_id, source="SALESFORCE"
-            )
-            if entry["sourceListType"] == "Campaign" and entry["objectTypeId"] == "Contact":
-                api.keep_converted_contacts(records, stream, members)
-            entry["snapshotMemberSetFingerprint"] = member_set_fingerprint(members)
-            writes.append((records, stream))
-            snapshots.append((snapshot_id, members, snapshot, sent))
+            try:
+                count, members, leads = api.members(entry, segment_id in scope, limit, counts)
+                entry["sourceMemberCount"] = count
+                if entry["sourceListType"] == "ListView":
+                    fresh_counts[segment_id] = count
+                if count > limit:
+                    entry["isOverMemberLimit"] = True
+                elif segment_id in scope:
+                    deliveries.append(self._membership(
+                        api, entry, members, leads, segment_id in full, confirmed.get(segment_id), job_id
+                    ))
+                entries.append(entry)
+            except (RuntimeError, ValueError, KeyError) as error:
+                logger.warning("Could not read Salesforce segment %s (%s)", segment_id, _reason(error))
+                if requested is not None:
+                    raise
+                skipped.append(segment_id)
 
-        inventory = inventory_batches(
-            [entry for entry, _ in sources], urlsplit(api.origin).hostname, requested is None and complete, job_id, source="SALESFORCE"
+        batches = inventory_batches(
+            entries, urlsplit(api.origin).hostname, complete, job_id, source="SALESFORCE", skipped_ids=skipped
         )
-        self._write_delivery(inventory, writes, snapshots)
+        self._write_delivery(batches, deliveries)
+        if requested is None and fresh_counts != counts:
+            try:
+                cache_path.parent.mkdir(parents=True, exist_ok=True)
+                cache_path.write_text(json.dumps({"day": day, "counts": fresh_counts}), encoding="utf-8")
+            except OSError:
+                logger.warning("Could not save Salesforce List View counts. Next run will refresh them.")
 
-    def _write_delivery(self, inventory, writes, snapshots):
+    def _membership(self, api, entry, members, leads, full, confirmed, job_id):
+        segment_id = entry["sourceSegmentId"]
+        # HubSpot already uses raw list IDs in this flow's shared snapshot directory.
+        snapshot_id = "salesforce_" + segment_id
+        snapshot = read_list_snapshot(self.snapshot_dir, self.flow_id, snapshot_id)
+        if snapshot:
+            apply_confirmation(snapshot, confirmed)
+        records, stream, sent = build_membership_records(
+            segment_id, members, snapshot, full, job_id, source="SALESFORCE"
+        )
+        signals = None
+        if leads is not None:
+            # Keep Lead provenance until the backend confirms removals, including across full retries.
+            held = members_possibly_held(snapshot)
+            prior = (snapshot or {}).get("change_signals") or {}
+            previous_leads = held.intersection(prior.get("leadIds", held))
+            api.keep_converted_contacts(records, stream, members - leads, previous_leads)
+            signals = {"leadIds": sorted(leads | previous_leads)}
+        entry["snapshotMemberSetFingerprint"] = member_set_fingerprint(members)
+        return (records, stream), (snapshot_id, members, snapshot, sent, signals)
+
+    def _write_delivery(self, inventory, deliveries):
         self._write_segment_records(inventory, SEGMENTS_STREAM)
-        for records, stream in writes:
+        for (records, stream), _ in deliveries:
             self._write_segment_records(records, stream)
-        # A failed conversion lookup or output write must not advance any list's baseline before a retry.
-        for snapshot_id, members, snapshot, sent in snapshots:
-            self._save_membership_snapshot(snapshot_id, members, snapshot, sent)
+        # Only advance snapshots after all streams are on disk.
+        for _, snapshot in deliveries:
+            self._save_membership_snapshot(*snapshot)
