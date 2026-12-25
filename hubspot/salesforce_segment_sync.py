@@ -32,6 +32,7 @@ API = "/services/data/v61.0/"
 OBJECTS = ("Lead", "Contact", "Account")
 REQUESTED = "cbx1_requested_segment_ids"
 CAMPAIGN_COUNT_BATCH_SIZE = 200
+CAMPAIGN_ACCOUNT_SUFFIX = ":Account"
 
 
 def _id(value):
@@ -137,7 +138,7 @@ class Salesforce:
             for row in groups:
                 accounts = row.get("accounts", 0)
                 counts[row["CampaignId"]] = row["size"] - accounts
-                counts[row["CampaignId"] + ":Account"] = accounts
+                counts[row["CampaignId"] + CAMPAIGN_ACCOUNT_SUFFIX] = accounts
         return counts
 
     def campaign_members(self, campaign_id, obj, limit):
@@ -166,7 +167,7 @@ class Salesforce:
             campaign_id = _id(row["Id"])
             audiences = [(campaign_id, row["Name"], "Contact")]
             if accounts_enabled:
-                audiences.append((campaign_id + ":Account", row["Name"] + " (Accounts)", "Account"))
+                audiences.append((campaign_id + CAMPAIGN_ACCOUNT_SUFFIX, row["Name"] + " (Accounts)", "Account"))
             for source_id, name, obj in audiences:
                 if requested is not None and source_id not in requested:
                     continue
@@ -189,7 +190,7 @@ class Salesforce:
         obj = entry["objectTypeId"]
         if entry["sourceListType"] == "Campaign":
             if selected:
-                return self.campaign_members(segment_id.removesuffix(":Account"), obj, limit)
+                return self.campaign_members(segment_id.removesuffix(CAMPAIGN_ACCOUNT_SUFFIX), obj, limit)
             return entry["sourceMemberCount"], set(), None
         if not selected and segment_id in counts:
             return counts[segment_id], set(), None
@@ -236,6 +237,17 @@ def _read_view_counts(path, day):
     return {}
 
 
+def _save_view_counts(path, day, previous, entries):
+    counts = {row["sourceSegmentId"]: row["sourceMemberCount"] for row in entries if row["sourceListType"] == "ListView"}
+    if counts == previous:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"day": day, "counts": counts}), encoding="utf-8")
+    except OSError:
+        logger.warning("Could not save Salesforce List View counts. Next run will refresh them.")
+
+
 class SalesforceSegmentSyncHandler(SegmentSyncHandler):
     def handle_read(self):
         root = os.environ.get("ROOT_DIR", ".")
@@ -246,12 +258,12 @@ class SalesforceSegmentSyncHandler(SegmentSyncHandler):
         api = Salesforce(config)
         requested = read_source_config(root).get(REQUESTED)
 
-        def tenant(key):
-            return read_tenant_config_key(root, self.snapshot_dir, "cbx1_salesforce_" + key)
+        def tenant(key, default):
+            return read_tenant_config_key(root, self.snapshot_dir, "cbx1_salesforce_" + key) or default
 
-        scope = set(requested if requested is not None else tenant("segment_ids") or [])
-        full = set(tenant("full_resync_list_ids") or [])
-        confirmed = tenant("confirmed_fingerprints") or {}
+        scope = set(requested if requested is not None else tenant("segment_ids", []))
+        full = set(tenant("full_resync_list_ids", []))
+        confirmed = tenant("confirmed_fingerprints", {})
         limit = read_max_members_per_list(root, self.snapshot_dir)
         inventory, complete = api.inventory(requested)
 
@@ -261,14 +273,11 @@ class SalesforceSegmentSyncHandler(SegmentSyncHandler):
         day = int(time.time() // 86400)
         counts = _read_view_counts(cache_path, day) if requested is None else {}
         entries, skipped, deliveries = [], [], []
-        fresh_counts = {}
         for entry in inventory:
             segment_id = entry["sourceSegmentId"]
             try:
                 count, members, leads = api.members(entry, segment_id in scope, limit, counts)
                 entry["sourceMemberCount"] = count
-                if entry["sourceListType"] == "ListView":
-                    fresh_counts[segment_id] = count
                 if count > limit:
                     entry["isOverMemberLimit"] = True
                 elif segment_id in scope:
@@ -286,12 +295,8 @@ class SalesforceSegmentSyncHandler(SegmentSyncHandler):
             entries, urlsplit(api.origin).hostname, complete, job_id, source="SALESFORCE", skipped_ids=skipped
         )
         self._write_delivery(batches, deliveries)
-        if requested is None and fresh_counts != counts:
-            try:
-                cache_path.parent.mkdir(parents=True, exist_ok=True)
-                cache_path.write_text(json.dumps({"day": day, "counts": fresh_counts}), encoding="utf-8")
-            except OSError:
-                logger.warning("Could not save Salesforce List View counts. Next run will refresh them.")
+        if requested is None:
+            _save_view_counts(cache_path, day, counts, entries)
 
     def _membership(self, api, entry, members, leads, full, confirmed, job_id):
         segment_id = entry["sourceSegmentId"]
