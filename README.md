@@ -352,7 +352,7 @@ Deployment is automated via [`.github/workflows/deploy.yml`](.github/workflows/d
 
 > **Note:** `marketo` is **not** in the deploy loop even though `marketo_handler.py` exists — a Marketo slot would run whatever was last deployed manually. Add it to the loop before relying on Marketo in any environment.
 
-**Mechanics:** runs on the self-hosted `cbx1-gcp-runner-small` runner, authenticates with the `HOTGLUE_API_KEY` repository secret (verified present before deploying), and deploys are serialized per target env via a concurrency group so concurrent prod deploys can't interleave. Manual deploys: Actions → "Deploy ETL to HotGlue" → Run workflow.
+**Mechanics:** runs on a GitHub-hosted runner, authenticates with the `HOTGLUE_API_KEY` repository secret (verified present before deploying), and deploys are serialized per target env via a concurrency group so concurrent prod deploys can't interleave. Manual deploys: Actions → "Deploy ETL to HotGlue" → Run workflow.
 
 ## Monitoring and Debugging
 
