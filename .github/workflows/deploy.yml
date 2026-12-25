@@ -89,26 +89,16 @@ jobs:
         env:
           HOTGLUE_API_KEY: ${{ secrets.HOTGLUE_API_KEY }}
         run: |
-          # AJ3x0LMYI is a bidirectional flow. The ETL must be deployed to EACH supported
-          # connector's slot, not just hubspot — otherwise read/write jobs for the other
-          # connectors run whatever was last deployed (stale), which is how Salesforce writes
-          # silently ran old code.
-          for TAP in hubspot salesforce; do
-            echo "::group::Deploy ETL --flow AJ3x0LMYI --tap $TAP"
-            npx -y @hotglue/cli@1.1.0 etl deploy \
-              --sourceFolder ./hubspot \
-              --env "$HOTGLUE_ENV" \
-              --flow AJ3x0LMYI \
-              --tap "$TAP" \
-              --apikey "$HOTGLUE_API_KEY"
-            echo "::endgroup::"
+          # Each connector runs its own copy of the script, even when it shares the flow.
+          for FLOW in AJ3x0LMYI LKILIiNQo; do
+            for TAP in hubspot salesforce; do
+              echo "::group::Deploy ETL --flow $FLOW --tap $TAP"
+              npx -y @hotglue/cli@1.1.0 etl deploy \
+                --sourceFolder ./hubspot \
+                --env "$HOTGLUE_ENV" \
+                --flow "$FLOW" \
+                --tap "$TAP" \
+                --apikey "$HOTGLUE_API_KEY"
+              echo "::endgroup::"
+            done
           done
-
-          echo "::group::Deploy ETL --flow LKILIiNQo --tap hubspot"
-          npx -y @hotglue/cli@1.1.0 etl deploy \
-            --sourceFolder ./hubspot \
-            --env "$HOTGLUE_ENV" \
-            --flow LKILIiNQo \
-            --tap hubspot \
-            --apikey "$HOTGLUE_API_KEY"
-          echo "::endgroup::"

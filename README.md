@@ -348,7 +348,25 @@ Deployment is automated via [`.github/workflows/deploy.yml`](.github/workflows/d
 
 ⚠️ **Merging to `main` deploys to dev immediately** (and `production` to prod). Doc-only changes (`README.md`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.gitignore`) are excluded via `paths-ignore` and do not trigger a deploy.
 
-**What a deploy does:** uploads `./hubspot` with `npx @hotglue/cli@1.1.0 etl deploy` for flow `AJ3x0LMYI` (hardcoded), once **per connector slot** — a `for TAP in hubspot salesforce` loop. The flow is bidirectional, so the ETL must land in *each* supported connector's slot; deploying only one previously left the other running stale code.
+The deploy job uploads `./hubspot` to each connector with `@hotglue/cli@1.1.0`. Each connector has its own copy of the ETL.
+
+| Flow | Connector | Purpose |
+|---|---|---|
+| `AJ3x0LMYI` | HubSpot and Salesforce | Bidirectional CRM sync |
+| `LKILIiNQo` | HubSpot and Salesforce | Read HubSpot lists, Salesforce Campaigns and List Views |
+
+### Roll out Salesforce segments
+
+1. Enable Salesforce alongside HubSpot on the existing segment flow. Include `LKILIiNQo` in `LIST_SYNC_FLOW_IDS`. Deploy the Salesforce script before starting a job.
+2. Connect the environment’s Salesforce app. Select only `Organization.Id` in the field map. Keep discovery on every job off to conserve Salesforce API calls.
+3. Deploy the backend readers, apply the three segment validators, then deploy the importer. Check that the webhook identifies the connector and that the CBX1 target points to the correct workspace.
+4. Test a Campaign and a List View before enabling scheduled sync. For a rollback, stop the Salesforce schedule and leave HubSpot running.
+
+The transform reads Campaigns and SOQL-compatible Lead, Contact and Account List Views with the connected user’s permissions. Campaigns use their Salesforce ID for people and `<campaign ID>:Account` for accounts when Accounts as Campaign Members is enabled. Each List View uses its own ID. The instance hostname identifies the Salesforce account for source links.
+
+Salesforce snapshots use a `salesforce_` prefix so a matching HubSpot ID keeps its own history. The backend writes `cbx1_salesforce_segment_ids`, `cbx1_salesforce_full_resync_list_ids` and `cbx1_salesforce_confirmed_fingerprints` to tenant config. A run with `cbx1_requested_segment_ids` reads only the selected segments. Only a complete inventory can mark missing segments as deleted.
+
+Scheduled runs always read imported views. For other views the script reuses the last count from the same UTC day. A failed read keeps the segment in the inventory and preserves its last successful membership. If the connection cannot read Campaigns, List Views still sync and the run skips deletion checks. A failed manual refresh reports the error to the caller.
 
 > **Note:** `marketo` is **not** in the deploy loop even though `marketo_handler.py` exists — a Marketo slot would run whatever was last deployed manually. Add it to the loop before relying on Marketo in any environment.
 
