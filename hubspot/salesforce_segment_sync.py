@@ -154,7 +154,9 @@ class Salesforce:
         )
         contacts = {_id(row["ContactId"]) for row in rows if row.get("ContactId")}
         leads = {_id(row["LeadId"]) for row in rows if not row.get("ContactId")}
-        return count, contacts | leads, leads
+        converted = {_id(row["LeadId"]): _id(row["ContactId"]) for row in rows
+                     if row.get("LeadId") and row.get("ContactId")}
+        return count, contacts | leads, (leads, converted)
 
     def campaigns(self, requested):
         _, campaigns = self.query("SELECT Id, Name FROM Campaign")
@@ -197,29 +199,38 @@ class Salesforce:
         count, members = self.view_members(obj, segment_id, selected, limit)
         return count, members, None
 
-    def keep_converted_contacts(self, records, stream, contacts, previous_leads):
-        # A conversion can span batches, or the Contact can already belong to this Campaign. Reassert
-        # it with the Lead removal so the backend can drop a pending Lead without removing their person.
+    def _retained_contacts(self, removed, contacts, converted):
+        # CampaignMember can still carry both IDs. Query only former Leads without that direct link.
+        missing = removed.difference(converted)
+        retained = {converted[key] for key in removed if key in converted}
+        if missing:
+            ids = ", ".join(f"'{_id(value)}'" for value in sorted(missing))
+            _, leads = self.query(
+                f"SELECT Id, ConvertedContactId FROM Lead WHERE Id IN ({ids})", include_deleted=True
+            )
+            if missing.difference(row["Id"] for row in leads):
+                return contacts
+            retained.update(row["ConvertedContactId"] for row in leads)
+        return retained & contacts
+
+    def keep_converted_contacts(self, records, stream, contacts, previous_leads, converted):
+        # Reassert a converted Contact with its Lead removal even when it arrived in an earlier batch.
         field = "memberIds" if stream == MEMBERSHIP_FULL_BATCH_STREAM else "addedMemberIds"
         for record in records:
             data = record["data"]
             removed = previous_leads.intersection(data.get("removedMemberIds", []))
             if not removed or not contacts:
                 continue
-            ids = ", ".join(f"'{_id(value)}'" for value in sorted(removed))
-            _, leads = self.query(
-                f"SELECT Id, ConvertedContactId FROM Lead WHERE Id IN ({ids})", include_deleted=True
-            )
-            retained = {row["ConvertedContactId"] for row in leads} & contacts
-            # A converted Lead may no longer be visible. Keep the removal bounded, or retry this
-            # Campaign without confirming a fingerprint that would drop a retained Contact.
-            if removed.difference(row["Id"] for row in leads):
-                if len(contacts) > MEMBER_BATCH_SIZE:
-                    logger.warning("Missing Lead conversion results for Campaign %s", record["lookupKey"])
-                    raise ValueError("Incomplete Salesforce Lead conversion lookup")
-                retained = contacts
-            if retained:
-                data[field] = sorted(set(data.get(field, [])) | retained)
+            retained = self._retained_contacts(removed, contacts, converted)
+            if not retained:
+                continue
+            present = retained.union(data.get(field, []))
+            if len(present) + len(data["removedMemberIds"]) <= MEMBER_BATCH_SIZE:
+                data[field] = sorted(present)
+            else:
+                # A purged Lead has no conversion link. The importer can check its saved Contact ID
+                # against the current members without writing the entire Campaign a second time.
+                data["retainedMemberIds"] = sorted(retained)
 
 
 def _entry(source_id, name, obj, kind, count):
@@ -276,13 +287,13 @@ class SalesforceSegmentSyncHandler(SegmentSyncHandler):
         for entry in inventory:
             segment_id = entry["sourceSegmentId"]
             try:
-                count, members, leads = api.members(entry, segment_id in scope, limit, counts)
+                count, members, campaign = api.members(entry, segment_id in scope, limit, counts)
                 entry["sourceMemberCount"] = count
                 if count > limit:
                     entry["isOverMemberLimit"] = True
                 elif segment_id in scope:
                     deliveries.append(self._membership(
-                        api, entry, members, leads, segment_id in full, confirmed.get(segment_id), job_id
+                        api, entry, members, campaign, segment_id in full, confirmed.get(segment_id), job_id
                     ))
                 entries.append(entry)
             except (RuntimeError, ValueError, KeyError) as error:
@@ -298,7 +309,7 @@ class SalesforceSegmentSyncHandler(SegmentSyncHandler):
         if requested is None:
             _save_view_counts(cache_path, day, counts, entries)
 
-    def _membership(self, api, entry, members, leads, full, confirmed, job_id):
+    def _membership(self, api, entry, members, campaign, full, confirmed, job_id):
         segment_id = entry["sourceSegmentId"]
         # HubSpot already uses raw list IDs in this flow's shared snapshot directory.
         snapshot_id = "salesforce_" + segment_id
@@ -309,12 +320,13 @@ class SalesforceSegmentSyncHandler(SegmentSyncHandler):
             segment_id, members, snapshot, full, job_id, source="SALESFORCE"
         )
         signals = None
-        if leads is not None:
+        if campaign is not None:
+            leads, converted = campaign
             # Keep Lead provenance until the backend confirms removals, including across full retries.
             held = members_possibly_held(snapshot)
             prior = (snapshot or {}).get("change_signals") or {}
             previous_leads = held.intersection(prior.get("leadIds", held))
-            api.keep_converted_contacts(records, stream, members - leads, previous_leads)
+            api.keep_converted_contacts(records, stream, members - leads, previous_leads, converted)
             signals = {"leadIds": sorted(leads | previous_leads)}
         entry["snapshotMemberSetFingerprint"] = member_set_fingerprint(members)
         return (records, stream), (snapshot_id, members, snapshot, sent, signals)

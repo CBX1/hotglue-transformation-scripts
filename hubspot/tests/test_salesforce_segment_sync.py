@@ -485,20 +485,34 @@ def test_invisible_lead_cannot_remove_a_contact_in_another_batch(org, tmp_path, 
     assert removed[field] == ["person"]
 
 
-def test_missing_lead_with_too_many_possible_contacts_preserves_snapshot_until_retry(org, tmp_path):
-    scope = {"cbx1_salesforce_segment_ids": [CAMPAIGN, "contacts"]}
+@pytest.mark.parametrize("full", [True, False])
+@pytest.mark.parametrize("count", [sync.MEMBER_BATCH_SIZE, sync.MEMBER_BATCH_SIZE + 1])
+def test_purged_lead_does_not_block_a_large_campaign_or_repeat_member_writes(org, tmp_path, full, count):
+    scope = {"cbx1_salesforce_segment_ids": [CAMPAIGN]}
     run(tmp_path, **scope)
-    org.members = [{"ContactId": f"person{i}"} for i in range(sync.MEMBER_BATCH_SIZE + 1)]
-    inventory, records = run(tmp_path, **scope)
-    assert CAMPAIGN in inventory["allListIds"]
-    assert not any(key == CAMPAIGN for _, key, _ in records)
-    old = sync.read_list_snapshot(str(tmp_path / "snapshots"), "LKILIiNQo", "salesforce_" + CAMPAIGN)
-    assert old["members"] == {"lead", "person"}
-    org.converted = [{"Id": "lead", "ConvertedContactId": "person0"}]
-    _, retry = run(tmp_path, **scope)
-    removal = next(row for _, _, row in retry if "lead" in row["removedMemberIds"])
-    assert "person0" in removal["addedMemberIds"]
+    contacts = [f"person{i}" for i in range(count)]
+    org.members = [{"ContactId": c} for c in contacts]
+    _, records = run(tmp_path, cbx1_salesforce_full_resync_list_ids=[CAMPAIGN] if full else [], **scope)
+    removal = next(row for _, _, row in records if "lead" in row.get("removedMemberIds", []))
+    assert set(removal["retainedMemberIds"]) == set(contacts)
+    writes = [i for _, _, row in records for i in row.get("memberIds", row.get("addedMemberIds", []))]
+    assert sorted(writes) == sorted(contacts)
+    for _, _, row in records:
+        added = row.get("memberIds", row.get("addedMemberIds", []))
+        assert len(added) + len(row.get("removedMemberIds", [])) <= sync.MEMBER_BATCH_SIZE
     assert not run(tmp_path, **scope)[1]
+    org.members.append({"ContactId": "later"})
+    _, update = run(tmp_path, **scope)
+    assert update[0][2]["addedMemberIds"] == ["later"]
+
+
+def test_campaign_member_pair_needs_no_lookup_of_the_converted_lead(org, tmp_path):
+    run(tmp_path, [CAMPAIGN])
+    org.members = [{"LeadId": "lead", "ContactId": "person"}]
+    _, records = run(tmp_path, [CAMPAIGN])
+    assert records[0][2]["addedMemberIds"] == ["person"]
+    assert records[0][2]["removedMemberIds"] == ["lead"]
+    assert not any("ConvertedContactId" in query for query in org.queries)
 
 
 def test_contact_removal_needs_no_lead_lookup(org, tmp_path):
