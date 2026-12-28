@@ -16,8 +16,9 @@ permissions:
 
 jobs:
   sync-to-main:
-    # On demand: a reclaimed Spot runner would lose the sync with no alert.
-    runs-on: ubuntu-latest
+    # Our own runners for private repos. Public repos must stay off self-hosted
+    # runners, and GitHub's are free for them.
+    runs-on: ${{ github.event.repository.private && 'cbx1-gke-runner-tiny' || 'ubuntu-latest' }}
     timeout-minutes: 15
 
     steps:
