@@ -66,6 +66,7 @@ class Salesforce:
         self.origin = config["instance_url"].rstrip("/")
         if not re.fullmatch(r"https://(?:[a-zA-Z0-9-]+\.)+my\.salesforce\.com", self.origin):
             raise ValueError("Expected a Salesforce My Domain instance")
+        self.organization_id = _id(config.get("connection_org_id"))
         self.session = requests.Session()
         self.session.headers.update({"Authorization": "Bearer " + config["access_token"]})
 
@@ -109,9 +110,14 @@ class Salesforce:
             if order and "'" not in sort:
                 filters = before
             count = self.get("query", f"SELECT COUNT() FROM {obj}" + filters)
-            return count["totalSize"], set()
-        size, rows = self.query(f"SELECT Id FROM {obj}" + filters, limit)
-        return size, {_id(row["Id"]) for row in rows}
+            return count["totalSize"], set(), None
+        fields = "Id, ConvertedContactId" if obj == "Lead" else "Id"
+        size, rows = self.query(f"SELECT {fields} FROM {obj}" + filters, limit)
+        members = {_id(row["Id"]) for row in rows}
+        if obj != "Lead":
+            return size, members, None
+        converted = {_id(row["Id"]): _id(row["ConvertedContactId"]) for row in rows if row.get("ConvertedContactId")}
+        return size, members, (members, converted)
 
     def list_views(self, requested):
         _, views = self.query(
@@ -196,8 +202,7 @@ class Salesforce:
             return entry["sourceMemberCount"], set(), None
         if not selected and segment_id in counts:
             return counts[segment_id], set(), None
-        count, members = self.view_members(obj, segment_id, selected, limit)
-        return count, members, None
+        return self.view_members(obj, segment_id, selected, limit)
 
     def _retained_contacts(self, removed, contacts, converted):
         # CampaignMember can still carry both IDs. Query only former Leads without that direct link.
@@ -267,10 +272,14 @@ class SalesforceSegmentSyncHandler(SegmentSyncHandler):
         # in source-config.json, and the earlier tap token can already be invalid by the ETL stage.
         config = json.loads((Path(root) / "source-config.json").read_text(encoding="utf-8"))
         api = Salesforce(config)
-        requested = read_source_config(root).get(REQUESTED)
+        run = read_source_config(root)
+        requested = run.get(REQUESTED)
+        if requested is not None and run.get("cbx1_requested_source_account_id") != api.organization_id:
+            raise ValueError("The selected segments belong to a different Salesforce organization")
 
         def tenant(key, default):
-            return read_tenant_config_key(root, self.snapshot_dir, "cbx1_salesforce_" + key) or default
+            name = f"cbx1_salesforce_{key}_{api.organization_id}"
+            return read_tenant_config_key(root, self.snapshot_dir, name) or default
 
         scope = set(requested if requested is not None else tenant("segment_ids", []))
         full = set(tenant("full_resync_list_ids", []))
@@ -280,20 +289,20 @@ class SalesforceSegmentSyncHandler(SegmentSyncHandler):
 
         # Unselected views cost two API calls each. Their counts can wait until tomorrow, but an import
         # must always use fresh membership, including for the over-limit check.
-        cache_path = Path(self.snapshot_dir) / f"salesforce_view_counts_{self.flow_id}.json"
+        cache_path = Path(self.snapshot_dir) / f"salesforce_view_counts_{api.organization_id}_{self.flow_id}.json"
         day = int(time.time() // 86400)
         counts = _read_view_counts(cache_path, day) if requested is None else {}
         entries, skipped, deliveries = [], [], []
         for entry in inventory:
             segment_id = entry["sourceSegmentId"]
             try:
-                count, members, campaign = api.members(entry, segment_id in scope, limit, counts)
+                count, members, lead_info = api.members(entry, segment_id in scope, limit, counts)
                 entry["sourceMemberCount"] = count
                 if count > limit:
                     entry["isOverMemberLimit"] = True
                 elif segment_id in scope:
                     deliveries.append(self._membership(
-                        api, entry, members, campaign, segment_id in full, confirmed.get(segment_id), job_id
+                        api, entry, members, lead_info, segment_id in full, confirmed.get(segment_id), job_id
                     ))
                 entries.append(entry)
             except (RuntimeError, ValueError, KeyError) as error:
@@ -303,16 +312,17 @@ class SalesforceSegmentSyncHandler(SegmentSyncHandler):
                 skipped.append(segment_id)
 
         batches = inventory_batches(
-            entries, urlsplit(api.origin).hostname, complete, job_id, source="SALESFORCE", skipped_ids=skipped
+            entries, api.organization_id, complete, job_id, source="SALESFORCE",
+            skipped_ids=skipped, source_host=urlsplit(api.origin).hostname,
         )
         self._write_delivery(batches, deliveries)
         if requested is None:
             _save_view_counts(cache_path, day, counts, entries)
 
-    def _membership(self, api, entry, members, campaign, full, confirmed, job_id):
+    def _membership(self, api, entry, members, lead_info, full, confirmed, job_id):
         segment_id = entry["sourceSegmentId"]
-        # HubSpot already uses raw list IDs in this flow's shared snapshot directory.
-        snapshot_id = "salesforce_" + segment_id
+        # A renamed org keeps its history. A different org linked to this flow starts fresh.
+        snapshot_id = f"salesforce_{api.organization_id}_{segment_id}"
         snapshot = read_list_snapshot(self.snapshot_dir, self.flow_id, snapshot_id)
         if snapshot:
             apply_confirmation(snapshot, confirmed)
@@ -320,14 +330,24 @@ class SalesforceSegmentSyncHandler(SegmentSyncHandler):
             segment_id, members, snapshot, full, job_id, source="SALESFORCE"
         )
         signals = None
-        if campaign is not None:
-            leads, converted = campaign
-            # Keep Lead provenance until the backend confirms removals, including across full retries.
-            held = members_possibly_held(snapshot)
-            prior = (snapshot or {}).get("change_signals") or {}
-            previous_leads = held.intersection(prior.get("leadIds", held))
-            api.keep_converted_contacts(records, stream, members - leads, previous_leads, converted)
-            signals = {"leadIds": sorted(leads | previous_leads)}
+        retained = []
+        if lead_info is not None:
+            leads, converted = lead_info
+            if entry["sourceListType"] == "ListView":
+                # Several converted Leads can represent one person. Only the surviving conversions need checking.
+                retained = sorted(set(converted.values()))
+            else:
+                # Keep Lead provenance until the backend confirms removals, including across full retries.
+                held = members_possibly_held(snapshot)
+                prior = (snapshot or {}).get("change_signals") or {}
+                previous_leads = held.intersection(prior.get("leadIds", held))
+                api.keep_converted_contacts(records, stream, members - leads, previous_leads, converted)
+                signals = {"leadIds": sorted(leads | previous_leads)}
+        for record in records:
+            data = record["data"]
+            data["sourceAccountId"] = api.organization_id
+            if retained and data.get("removedMemberIds"):
+                data["retainedMemberIds"] = retained
         entry["snapshotMemberSetFingerprint"] = member_set_fingerprint(members)
         return (records, stream), (snapshot_id, members, snapshot, sent, signals)
 

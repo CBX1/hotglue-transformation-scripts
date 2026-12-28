@@ -346,7 +346,7 @@ def build_list_inventory_records(
     return inventory_batches(entries, source_account_id, unscoped, job_id, "HUBSPOT") if entries else []
 
 
-def inventory_batches(entries, source_account_id, unscoped, job_id, source, skipped_ids=()):
+def inventory_batches(entries, source_account_id, unscoped, job_id, source, skipped_ids=(), source_host=None):
     batches = [entries[i:i + LIST_BATCH_SIZE] for i in range(0, len(entries), LIST_BATCH_SIZE)]
     if not batches and unscoped:
         batches = [[]]
@@ -362,6 +362,8 @@ def inventory_batches(entries, source_account_id, unscoped, job_id, source, skip
             "totalBatches": total_batches,
             "lists": batch,
         }
+        if source_host:
+            payload["sourceHost"] = source_host
         if unscoped and index == total_batches:
             # A list visible in discovery is still present even when its membership cannot be read.
             payload["allListIds"] = [entry["sourceSegmentId"] for entry in entries] + list(skipped_ids)
