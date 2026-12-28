@@ -49,7 +49,7 @@ jobs:
       - name: Create sync branch
         id: create-branch
         if: steps.unsynced.outputs.count != '0'
-        timeout-minutes: 5
+        timeout-minutes: 7
         run: |
           TIMESTAMP=$(date +"%Y%m%d-%H%M%S")
           BRANCH_NAME="sync/production-to-main-${TIMESTAMP}"
@@ -210,6 +210,10 @@ jobs:
                 HEADER="❌ Sync PR merge failed"
                 DETAIL="Conflict-free, but the merge command failed. See the workflow run."
                 ;;
+              closed)
+                HEADER="🚫 Sync PR was closed before it merged"
+                DETAIL="Production is not synced to main. Reopen the PR or run the workflow again."
+                ;;
               *)
                 HEADER="❔ Sync PR needs attention"
                 DETAIL="Outcome could not be determined automatically."
@@ -226,7 +230,7 @@ jobs:
               '{
                 blocks: [
                   { type: "section", text: { type: "mrkdwn", text: ("*" + $header + "*") } },
-                  { type: "section", text: { type: "mrkdwn", text: ("*PR:* <" + $pr_url + "|#" + $pr_num + " — " + $pr_title + ">\n" + $detail) } },
+                  { type: "section", text: { type: "mrkdwn", text: ("*PR:* <" + $pr_url + "|#" + $pr_num + " — " + ($pr_title | gsub("&"; "&amp;") | gsub("<"; "&lt;") | gsub(">"; "&gt;")) + ">\n" + $detail) } },
                   { type: "context", elements: [ { type: "mrkdwn", text: ("production → main sync (" + $repo + ")") } ] }
                 ]
               }')
