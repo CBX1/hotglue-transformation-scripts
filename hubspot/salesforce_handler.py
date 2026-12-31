@@ -501,24 +501,39 @@ class SalesforceHandler(BaseETLHandler):
         ), stream)
 
     @staticmethod
-    def _resolve_people(people: pd.DataFrame) -> pd.DataFrame:
+    def _collect_lead_conversions(people: pd.DataFrame) -> list:
+        links = []
+        unlinked_count = 0
+        for index, row in people["data"].items():
+            if row["salesforceObject"] != "Lead":
+                continue
+            contact_id = row.get("ConvertedContactId")
+            if isinstance(contact_id, str) and contact_id.strip():
+                links.append((index, row, contact_id))
+            elif row.get("IsConverted"):
+                if "ConvertedContactId" not in row:
+                    raise ValueError("Converted Salesforce Lead is missing ConvertedContactId")
+                # A converted Lead's old email may now belong to someone else.
+                row["salesforceIdentityConflict"] = True
+                people.at[index, "lookupKey"] = row["Id"]
+                unlinked_count += 1
+        if unlinked_count:
+            logger.warning(
+                "Reporting %d converted Lead(s) without ConvertedContactId as identity conflicts", unlinked_count
+            )
+        return links
+
+    def _resolve_people(self, people: pd.DataFrame) -> pd.DataFrame:
         if people.empty:
             return people
 
-        if people["sourceRecordId"].isna().any():
+        if people["sourceRecordId"].fillna("").astype(str).str.strip().eq("").any():
             raise ValueError("Salesforce person is missing Id")
         # Prefer the Contact's fields. A delta can also contain only converted Leads.
         contacts = {row["Id"]: row for row in people["data"] if row["salesforceObject"] == "Contact"}
         converted = []
         aliases = {}
-        for index, row in people["data"].items():
-            if row["salesforceObject"] != "Lead":
-                continue
-            contact_id = row.get("ConvertedContactId")
-            if not contact_id:
-                if row.get("IsConverted"):
-                    raise ValueError("Converted Salesforce Lead is missing ConvertedContactId")
-                continue
+        for index, row, contact_id in self._collect_lead_conversions(people):
             contact = contacts.setdefault(contact_id, row)
             aliases.setdefault(contact_id, set()).add(row["Id"])
             if row.get("HasOptedOutOfEmail"):
@@ -623,7 +638,7 @@ class SalesforceHandler(BaseETLHandler):
             )
 
         def _clean(value):
-            if value is None or (isinstance(value, float) and pd.isna(value)):
+            if pd.isna(value):
                 return None
             host = str(value).strip()
             if not host:

@@ -41,6 +41,12 @@ def test_read_without_manual_config_preserves_both_person_types(tmp_path):
     assert all(r["source"] == "SALESFORCE" for _, r in rows)
 
 
+def test_nullable_website_does_not_create_a_shared_placeholder_domain(tmp_path):
+    accounts = pd.DataFrame({"Id": ["001A", "001B"], "Website": pd.Series([pd.NA, "example.org"], dtype="string")})
+    rows = read(tmp_path, {"Account": accounts})
+    assert [row["lookupKey"] for _, row in rows] == ["example.org"]
+
+
 def test_conversion_keeps_the_contact_and_the_former_lead_id(tmp_path):
     lead = dict(LEAD, IsConverted=True, ConvertedContactId="003C", HasOptedOutOfEmail=True)
     rows = read(tmp_path, {"Lead": [lead], "Contact": [CONTACT]})
@@ -93,6 +99,36 @@ def test_missing_id_never_links_an_unconverted_lead(tmp_path):
 def test_missing_conversion_link_is_rejected(tmp_path):
     with pytest.raises(ValueError, match="missing ConvertedContactId"):
         read(tmp_path, {"Lead": [dict(LEAD, IsConverted=True)]})
+
+
+@pytest.mark.parametrize("link", [None, "", "   "])
+def test_unlinked_conversion_is_reported_by_id_without_blocking_its_old_email(tmp_path, caplog, link):
+    orphan = dict(LEAD, Email=CONTACT["Email"], IsConverted=True, ConvertedContactId=link,
+                  HasOptedOutOfEmail=True)
+    valid = dict(LEAD, Id="00QM", IsConverted=True, ConvertedContactId=CONTACT["Id"])
+    rows = read(tmp_path, {"Contact": [CONTACT], "Lead": [orphan, valid, dict(LEAD, Id="00QN")]})
+    people = {r["lookupKey"]: r for _, r in rows}
+    assert set(people) == {CONTACT["Email"], "00QL", LEAD["Email"]}
+    assert people["00QL"]["sourceRecordId"] == "00QL"
+    assert people["00QL"]["data"]["salesforceIdentityConflict"] is True
+    assert people["00QL"]["data"]["HasOptedOutOfEmail"] is True
+    contact = people[CONTACT["Email"]]["data"]
+    assert contact["salesforceLeadIds"] == ["00QM"]
+    assert not contact.get("HasOptedOutOfEmail")
+    assert "1 converted Lead" in caplog.text
+    assert CONTACT["Email"] not in caplog.text
+
+
+def test_all_null_conversion_links_still_report_each_lead(tmp_path):
+    first = dict(LEAD, IsConverted="true", ConvertedContactId=None)
+    rows = read(tmp_path, {"Lead": [first, dict(first, Id="00QM")]})
+    assert {row["lookupKey"] for _, row in rows} == {"00QL", "00QM"}
+    assert all(row["data"]["salesforceIdentityConflict"] for _, row in rows)
+
+
+def test_unlinked_conversion_cannot_send_a_blank_lookup_key(tmp_path):
+    with pytest.raises(ValueError, match="missing Id"):
+        read(tmp_path, {"Lead": [dict(LEAD, Id="  ", IsConverted=True, ConvertedContactId=None)]})
 
 
 @pytest.mark.parametrize("include_contact", [True, False])
