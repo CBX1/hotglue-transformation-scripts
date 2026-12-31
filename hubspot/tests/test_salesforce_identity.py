@@ -126,6 +126,11 @@ def test_all_null_conversion_links_still_report_each_lead(tmp_path):
     assert all(row["data"]["salesforceIdentityConflict"] for _, row in rows)
 
 
+def test_unlinked_conversion_cannot_send_a_blank_lookup_key(tmp_path):
+    with pytest.raises(ValueError, match="missing Id"):
+        read(tmp_path, {"Lead": [dict(LEAD, Id="  ", IsConverted=True, ConvertedContactId=None)]})
+
+
 @pytest.mark.parametrize("include_contact", [True, False])
 def test_converted_leads_share_aliases_and_opt_out(tmp_path, include_contact):
     first = dict(LEAD, IsConverted=True, ConvertedContactId="003C", HasOptedOutOfEmail=False)

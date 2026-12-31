@@ -505,7 +505,7 @@ class SalesforceHandler(BaseETLHandler):
         if people.empty:
             return people
 
-        if people["sourceRecordId"].isna().any():
+        if people["sourceRecordId"].fillna("").astype(str).str.strip().eq("").any():
             raise ValueError("Salesforce person is missing Id")
         # Prefer the Contact's fields. A delta can also contain only converted Leads.
         contacts = {row["Id"]: row for row in people["data"] if row["salesforceObject"] == "Contact"}
