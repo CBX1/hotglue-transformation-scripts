@@ -511,13 +511,20 @@ class SalesforceHandler(BaseETLHandler):
         contacts = {row["Id"]: row for row in people["data"] if row["salesforceObject"] == "Contact"}
         converted = []
         aliases = {}
+        unlinked = 0
         for index, row in people["data"].items():
             if row["salesforceObject"] != "Lead":
                 continue
             contact_id = row.get("ConvertedContactId")
-            if not contact_id:
-                if row.get("IsConverted"):
+            if not isinstance(contact_id, str) or not contact_id.strip():
+                if not row.get("IsConverted"):
+                    continue
+                if "ConvertedContactId" not in row:
                     raise ValueError("Converted Salesforce Lead is missing ConvertedContactId")
+                # Report this Lead by ID before checking emails. Its old address may have a new owner.
+                row["salesforceIdentityConflict"] = True
+                people.at[index, "lookupKey"] = row["Id"]
+                unlinked += 1
                 continue
             contact = contacts.setdefault(contact_id, row)
             aliases.setdefault(contact_id, set()).add(row["Id"])
@@ -525,6 +532,8 @@ class SalesforceHandler(BaseETLHandler):
                 contact["HasOptedOutOfEmail"] = True
             if contact is not row:
                 converted.append(index)
+        if unlinked:
+            logger.warning("Reporting %d converted Lead(s) without ConvertedContactId as identity conflicts", unlinked)
         owners = {}
         for contact_id, ids in aliases.items():
             contacts[contact_id]["salesforceLeadIds"] = sorted(ids)
@@ -623,7 +632,7 @@ class SalesforceHandler(BaseETLHandler):
             )
 
         def _clean(value):
-            if value is None or (isinstance(value, float) and pd.isna(value)):
+            if pd.isna(value):
                 return None
             host = str(value).strip()
             if not host:
